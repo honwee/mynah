@@ -27,12 +27,12 @@ WebRTC 流式对话数字人：语音进、唇形同步视频出;形象/TTS/ASR/
 
 > **硬件门槛先说清楚**:默认 FlashHead 形象引擎需要 **NVIDIA GPU(4090 级)**;
 > 轻量 wav2lipLS 路径可跑在更小的卡上。**一个形象 worker 同时服务一路会话**,
-> 部署规划请先读英文 README 的 Capacity & scaling 章节。完全没有 GPU?
+> 部署规划请先读下面的[容量与扩展](#容量与扩展)。完全没有 GPU?
 > 每个组件都可以指向远程 API。
 
 ## 亮点
 
-- **真实时，不是生成视频**：云端大脑在你说完 0.2 秒内接话，唇形视频 1 秒内开口，插话立刻停。内置语义轮次模型（Smart Turn v3.2）判断你是否真的说完。数字见英文 README 的 Performance。
+- **真实时，不是生成视频**：云端大脑在你说完 0.2 秒内接话，唇形视频 1 秒内开口，插话立刻停。内置语义轮次模型（Smart Turn v3.2）判断你是否真的说完。数字见下面的[性能](#性能)。
 - **一张肖像，一个半身形象**：FlashHead 渲染整头贴回 720×1280 头到腰画布，待机呼吸与动作片段同画布烘焙，内置 Luna、Nova 预设；自己的肖像一步 prepare。
 - **有本能，不只会答**：本能层在大脑还在组织语言时选好表情和动作，说完即做。接 Jev 认知模型，断网自动降级到零依赖的关键词规则。见 `docs/zh/guide/instinct.md`。
 - **是控制台，不是脚本**：形象、声音、知识库（pgvector RAG + 精排）、频道发布、访问控制、并发配额、引擎池显存账、一键给频道换形象、会话监控。
@@ -73,6 +73,132 @@ bash setup-flashhead.sh
 docker compose up -d --build
 ```
 
+## 硬件要求
+
+**按你想跑的档位**（数字均在 RTX 4090 上实测，单 worker 稳态显存；控制台会按你的显卡重新算容量）：
+
+| 档位 | 形象引擎 | 显存 | 能跑的卡 |
+|---|---|---|---|
+| **最省** | wav2lipLS（256）≈ **2 GB** + 语音识别 1.4 GB，EdgeTTS 不占 | ≈ 3.5 GB | 任意 6 GB 显卡（RTX 2060 / 3050 / 4060 级） |
+| 画质 | FlashHead ≈ 6.6 GB *或* MuseTalk 1.5 ≈ 7.7 GB，+ 语音识别 | ≈ 8–9 GB | 12 GB 显卡（RTX 3060 12G / 4070），一路实时会话 |
+| 并发池 | 2 × MuseTalk + 语音识别，或 MuseTalk + FlashHead | ≈ 17–20 GB | 24 GB 显卡（3090 / 4090），2–3 路并发 |
+| **没有显卡** | 远端形象 worker + 云端 LLM/TTS | 0 | 笔记本 / 云主机只跑 `cored` 和控制台 |
+
+wav2lipLS 权重：**256** 版公开，自动下载（[Release 附件](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth)）；更清晰的 **384** 版在社区群发放，或邮件 mynah@au56.com 索取。
+
+- **TTS**：默认 EdgeTTS 不占显卡；Qwen3-TTS（经 vLLM-omni）多占约 3 GB，支持音色克隆。
+- **网络 / 镜像**：默认按国内网络配置，模型从 `HF_ENDPOINT=https://hf-mirror.com` 下载，语音识别走 ModelScope。在海外请设 `HF_ENDPOINT=https://huggingface.co`（每个脚本都可单独覆盖）。
+- **主机**：Docker 25+ / Compose v2，NVIDIA 驱动 + `nvidia-container-toolkit`（CDI）。没有 Docker（AutoDL / UCloud 这类容器）？见 `deploy/cloud/`。
+
+## 容量与扩展
+
+部署前请先想清楚：**一个形象 worker 同一时间只服务一路会话**（第二路并发 offer 会收到 "engine busy"）。FlashHead 参考实现在 4090 上跑到实时的 1.56 倍，也就是一张卡约等于一位同时在线的访客，还给 TTS 留有余量。实际意味着：
+
+- **单机演示 / 展台 / 一体机**：开箱即用，这正是设计的最佳场景。
+- **N 位同时在线的访客**：在 N 张卡上跑 N 个形象 worker 进程（每个都是独立的 gRPC 端点），自己做会话路由。worker 在会话之间无状态，在 `/offer` 前面加一层薄路由（挑空闲 worker、转发）并不复杂。内置的多 worker 调度在路线图上，目前还没有。
+- **已发布的频道**按频道限制 `max_concurrent`，访客接口按 IP 限流（`--visitor-rate-limit`）；暴露到公网前请先读 [SECURITY.md](SECURITY.md)。
+- 管理后台的**调试台和访客用的是同一个 worker**，调试会话会和线上会话抢资源。
+
+## 架构
+
+<img src="assets/diagrams/architecture-layers.png" alt="Mynah 架构：客户端、实时核心、大脑 / 本能 / 引擎、控制面、存储和 GPU worker" width="820">
+
+每两层之间只有一个契约（完整说明见[文档 → 架构](https://honwee.github.io/mynah/zh/guide/architecture)）：
+
+```
+            Browser (WebRTC: video+audio, DataChannel)
+                 │  /offer  /human  /interrupt_talk
+                 ▼
+   ┌─────────────────────────────┐        ┌──────────────────────────────┐
+   │  cored  (Go realtime core)  │  gRPC  │  Python workers              │
+   │  WebRTC ⇄ session ⇄ pacing  │◀──────▶│  • avatar  (FlashHead/…)     │
+   │  TTS · LLM · RAG · turn FSM │ stream │  • asr     (SenseVoice)      │
+   └──────────────┬──────────────┘        │  • turn    (Smart Turn, audio)│
+                  │ same process (--db)   └──────────────────────────────┘
+                  ▼
+   ┌─────────────────────────────┐        host-native (OpenAI-compatible):
+   │  control plane (admin API)  │            TTS · ollama LLM · Postgres
+   │  config · KB/RAG · channels │
+   └─────────────────────────────┘
+```
+
+| 模块 | 包 | 作用 |
+|---|---|---|
+| 实时核心 | `internal/session`、`internal/rtc`、`internal/mediaenc` | WebRTC 连接、gRPC 流节奏控制、VP8/H.264/Opus 编码、轮次状态机 |
+| 数据面 | `internal/signaling` | 访客 HTTP：`/offer`、`/human`、`/interrupt_talk`、频道 |
+| 控制面 | `internal/control`、`internal/store`、`internal/channel` | 管理 API、配置热生效、知识库/RAG、可发布频道（需要 `--db`） |
+| 大脑 | `internal/llm` + `internal/tts`（本地）、`internal/qwenrt`（Qwen 实时）、`internal/pipecatrt`（Pipecat bot） | 三种可互换的对话大脑，对外是同一套事件接口 |
+| 本能层 | `internal/instinct` | 系统一：规则或 Jev 在大脑说话时挑选动作片段，有闸门、有节奏、可降级 |
+| 提供方 | `internal/rag`、`internal/asrclient`、`internal/turnclient`、`internal/engineclient` | 可插拔的 RAG / ASR / 轮次 / 形象客户端 |
+| 功能扩展 | `internal/{training,voiceclone,motion,avatarbake,rerank}` | 形象训练、声音克隆、动作骨架、待机与动作烘焙、RAG 精排 |
+| 形象 | `internal/avatarcatalog`、`workers/avatar/halfbody.py` | 内置预设（含 FlashHead 半身贴回）、每个形象的待机/动作素材 |
+| 组装接缝 | `core/` | 组合构建用的接口（`AuthProvider`、`Reranker`、`AdminExtension` 等） |
+| 组装 / 入口 | `app/`、`cmd/cored` | 参数解析、装配、`app.Main(app.Options{...})` |
+| Workers | `workers/{avatar,asr,turn,avatartrain,rerank}` | 实现 gRPC/HTTP 契约的 Python 推理引擎 |
+| 契约 | `proto/{avatarengine,turn,asr}/v1` | gRPC 服务定义（生成到 `gen/`） |
+
+## 性能
+
+公开演示机实测：单张 RTX 4090，Qwen 实时大脑，两个引擎 worker 在线，2026-10-11。待机不占 GPU：静默时播放的是 cored 回放的烘焙循环。
+
+| 指标 | MuseTalk 1.5（512） | FlashHead 半身（720×1280） |
+|---|---|---|
+| 判停 → 首包回复音频（云端大脑） | 1–170 ms | 1–170 ms |
+| 判停 → 引擎输出第一段口型音频 | 0.40–0.72 s | 0.86–1.15 s |
+| 引擎：音频到达 → 首帧（其中计算） | 0.32–0.55 s（0.24–0.48 s） | 0.79–0.90 s（0.62–0.76 s） |
+| 本地大脑（LLM + EdgeTTS）：请求 → 首包音频 / 首帧 | 0.37–0.52 s / 0.73–1.07 s | — |
+| 本能层决策（Jev 经代理 / 本地规则） | 0.4–0.85 s / 0 ms | 相同 |
+| 丢包恢复（访客 PLI → 关键帧） | ≤ 0.5 s | ≤ 0.5 s |
+| 显存（worker 常驻） | 7.6 GB | 6.4 GB |
+
+<img src="assets/diagrams/voice-turn.png" alt="Mynah 的一个语音轮次" width="820">
+
+## 接入 / API
+
+cored 对访客开放一组很小的 HTTP 接口（默认 `:8020`，TLS 为 `:8455`）。成功时返回 `{code:0, data:…}`。
+
+| 路由 | 方法 | 请求体 | 作用 |
+|---|---|---|---|
+| `/offer` | POST | `{sdp, type}` | WebRTC offer → `{sdp, type:"answer", sessionid}`，开始一路会话 |
+| `/human` | POST | `{sessionid, text, type:"chat"\|"echo", interrupt}` | 让数字人说话：`echo` 原文朗读，`chat` 经过 LLM |
+| `/interrupt_talk` | POST | `{sessionid}` | 插话打断：取消正在说的话 |
+| `/is_speaking` | POST | `{sessionid}` | 查询是否正在说话 |
+| `/channel/{slug}` · `/channel/{slug}/config` · `/channel/offer` | GET/POST | — | 已发布的访客频道（token / 域名 / CIDR 访问控制） |
+
+管理/控制面（`/api/v1/...`，需要 `--db` 和 Bearer 鉴权）另外提供配置、知识库/RAG、频道增删改、实时会话查看和调试台，完整路由见 `internal/control`。
+
+> **关于"可嵌入"**：目前通过这组 **REST + WebRTC** 接口（以及 gRPC worker 契约）接入，而不是作为 Go 库引入。`module mynah` 是应用形态，还没有发布成可 `go get` 的库。HTTP API 文档和一个最小的网页组件示例在近期路线图上。
+
+### 可插拔引擎（gRPC worker 契约）
+
+每类 worker 只实现一个流式契约，所以实现可以替换：
+
+- **`AvatarEngine`**（`proto/avatarengine/v1`）：`Session(stream ClientFrame) → stream ServerFrame`，送入音频块，返回编码好的音视频帧，另有 `Interrupt` / `Ready` / `Stats`。FlashHead 和 wav2lipLS 都实现了它。
+- **`AsrEngine`**（`proto/asr/v1`）：送入音频包，返回 `VadEvent` + `Transcript`（以及供轮次检测用的整句音频 `UtteranceAudio`）。
+- **`TurnDetector`**（`proto/turn/v1`）：`Predict(audio_pcm) → {eot_prob, end_of_turn}`。参考实现是仓库内置的 **Smart Turn v3.2**（Pipecat，BSD-2）。
+
+TTS 和 LLM 走 **OpenAI 兼容 HTTP**（`/v1/audio/speech`、`/v1/chat/completions`），任何兼容的服务或云端接口都能通过配置 / `.env` 直接替换。
+
+## 商用与许可
+
+Mynah 自身代码采用 **Apache-2.0**（[LICENSE](LICENSE)）。**默认附带的形象引擎可以商用**：FlashHead 是 Apache-2.0，wav2lipLS 用的是自训权重，唯一不可商用的引擎（经典 Rudrabha Wav2Lip）已经移除。各组件的来源、注意事项以及部署前要自己确认的两点，见 **[LICENSING.md](LICENSING.md)**。
+
+## 仓库结构
+
+```
+app/            组装 + 启动参数（app.Main 接缝）
+cmd/cored/      程序入口（注册完整功能集）
+core/           组装接口（在这里组合更精简的构建）
+internal/       实时核心、信令、控制面、各类提供方、功能扩展
+proto/  gen/    gRPC 契约 + 生成代码
+web/            访客组件（web/user）+ 管理控制台（web/admin）
+workers/        Python 引擎（avatar / asr / turn / avatartrain / rerank）
+deploy/compose/ docker-compose 开发/生产栈（含 README）
+deploy/setup/   首次运行引导（helper.py + 脚本）
+tools/probes/   无界面验收探针（不随发布）
+docs/           API 契约、合规指南
+```
+
 ## 合规提醒
 
 形象训练/声音克隆接口**强制 consent 授权字段**。克隆真人形象/声音属于
@@ -87,8 +213,8 @@ docker compose up -d --build
 
 ## 更多
 
-架构、API、引擎契约、能力清单见英文 [README.md](README.md);
-安全部署见 [SECURITY.md](SECURITY.md);贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+完整文档见 https://honwee.github.io/mynah/zh/ ；英文版 README 见 [README.md](README.md)；
+安全部署见 [SECURITY.md](SECURITY.md)；贡献指南见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ## 致谢
 
