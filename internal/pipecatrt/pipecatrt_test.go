@@ -59,7 +59,9 @@ func TestResampler24kTo16k(t *testing.T) {
 // fakePipecat is a WebsocketServerTransport+ProtobufFrameSerializer bot: on
 // any audio it sends an interruption, a transcription, two text deltas and
 // 24 kHz TTS audio, then goes quiet (reply end by gap).
-func fakePipecat(t *testing.T) (*httptest.Server, *sync.WaitGroup, *[]string) {
+// fakePipecat returns a snapshot func rather than the slice itself: the
+// handler goroutine appends under mu, so readers must take the same lock.
+func fakePipecat(t *testing.T) (*httptest.Server, *sync.WaitGroup, func() []string) {
 	var up websocket.Upgrader
 	var wg sync.WaitGroup
 	got := []string{}
@@ -108,7 +110,12 @@ func fakePipecat(t *testing.T) (*httptest.Server, *sync.WaitGroup, *[]string) {
 			}
 		}
 	}))
-	return srv, &wg, &got
+	snapshot := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), got...)
+	}
+	return srv, &wg, snapshot
 }
 
 func TestServeMapsPipecatFramesOntoEvents(t *testing.T) {
@@ -162,7 +169,7 @@ func TestServeMapsPipecatFramesOntoEvents(t *testing.T) {
 	if pcmN < 7900 || pcmN > 8100 { // 500 ms @ 16 kHz
 		t.Fatalf("pcm samples %d", pcmN)
 	}
-	if strings.Join(*got, ",") != "audio,transcription:你好,interruption" {
-		t.Fatalf("bot got %v", *got)
+	if bot := got(); strings.Join(bot, ",") != "audio,transcription:你好,interruption" {
+		t.Fatalf("bot got %v", bot)
 	}
 }
