@@ -18,7 +18,7 @@ No GPU? You can still build and test the Go core (`go build ./... && go test
 ./...`) and run the training worker in simulate mode
 (`PL_TRAIN_MODE=simulate python workers/avatartrain/server.py`).
 
-Go 1.22+; Python workers target 3.10+. Regenerate gRPC stubs with `buf
+Go 1.26+; Python workers target 3.10+. Regenerate gRPC stubs with `buf
 generate` (config in `buf.gen.yaml`) — generated code lives in `gen/` and is
 committed.
 

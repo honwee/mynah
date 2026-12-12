@@ -4,7 +4,7 @@
 # bind-mounted at runtime (see docker-compose.yml) so editing them needs no rebuild.
 #
 # Build context = mynah-turn repo root (so the Go source + gen/go are present).
-FROM golang:1.22 AS build
+FROM golang:1.26 AS build
 WORKDIR /src
 ENV GOPROXY=https://goproxy.cn,direct \
     GOSUMDB=off \

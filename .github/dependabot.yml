@@ -1,0 +1,20 @@
+# Weekly dependency update PRs. Go modules are grouped so the pion/grpc/x/*
+# stack moves together; GitHub Actions and the docs site get their own PRs.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule:
+      interval: weekly
+    groups:
+      go-deps:
+        patterns: ["*"]
+    open-pull-requests-limit: 5
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: npm
+    directory: /docs
+    schedule:
+      interval: monthly
