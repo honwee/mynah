@@ -4,6 +4,7 @@
 package signaling
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -20,18 +21,35 @@ import (
 	"mynah/internal/session"
 )
 
+type channelRegistry interface {
+	Resolve(context.Context, string) (*channel.Channel, error)
+	Reserve(context.Context, int64, string) error
+	Bundle(context.Context, *channel.Channel) (*session.ClientBundle, error)
+	Release(int64, string)
+}
+
 type Server struct {
 	mgr      *session.Manager
 	webDir   string
-	channels *channel.Registry    // nil = channel publish disabled (no --db)
+	channels channelRegistry      // nil = channel publish disabled (no --db)
 	rl       *ratelimit           // shared by offers and visitor controls
 	pollRL   *ratelimit           // polling must not consume /human tokens
 	chroma   func() config.Chroma // live keyer knobs for the visitor page; nil = defaults
+
+	requireSessionToken bool
 }
 
 func New(mgr *session.Manager, webDir string, channels *channel.Registry) *Server {
-	return &Server{mgr: mgr, webDir: webDir, channels: channels}
+	s := &Server{mgr: mgr, webDir: webDir}
+	if channels != nil {
+		s.channels = channels
+	}
+	return s
 }
+
+// SetRequireSessionToken enables per-session authorization for visitor HTTP
+// controls. Configure it before constructing the handler.
+func (s *Server) SetRequireSessionToken(required bool) { s.requireSessionToken = required }
 
 // SpeakingPollsPerMinute allows five /is_speaking polls per second per IP.
 const SpeakingPollsPerMinute = 300
@@ -68,6 +86,10 @@ func (s *Server) Handler() http.Handler {
 	for _, p := range []string{"/offer", "/human", "/interrupt_talk", "/is_speaking", "/actions", "/action"} {
 		mux.HandleFunc("OPTIONS "+p, preflight)
 	}
+	if s.requireSessionToken {
+		// The legacy placeholder accepts every method without reading a body.
+		mux.HandleFunc("OPTIONS /set_audiotype", preflight)
+	}
 	if s.channels != nil {
 		// Published channels: /channel/<slug> serves the visitor page
 		// (web/user/channel.html) and the page posts its WebRTC offer to
@@ -93,9 +115,17 @@ type offerReq struct {
 	Type string `json:"type"`
 }
 type offerResp struct {
-	SDP       string `json:"sdp"`
-	Type      string `json:"type"`
-	SessionID string `json:"sessionid"`
+	SDP          string `json:"sdp"`
+	Type         string `json:"type"`
+	SessionID    string `json:"sessionid"`
+	SessionToken string `json:"session_token,omitempty"`
+}
+
+func writeAnswer(w http.ResponseWriter, answer, sid, token string) {
+	if token != "" {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	writeJSON(w, offerResp{SDP: answer, Type: "answer", SessionID: sid, SessionToken: token})
 }
 
 func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
@@ -104,7 +134,7 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	answer, sid, err := s.mgr.CreateFromOffer(req.SDP)
+	answer, sid, token, err := s.mgr.CreateVisitor(req.SDP, "", nil, nil, s.requireSessionToken)
 	if err != nil {
 		log.Printf("offer failed: %v", err)
 		if errors.Is(err, session.ErrNoFreeWorker) {
@@ -114,27 +144,61 @@ func (s *Server) handleOffer(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	writeJSON(w, offerResp{SDP: answer, Type: "answer", SessionID: sid})
+	writeAnswer(w, answer, sid, token)
 }
 
 // ---- control routes (wrapped {code,data}/{code,msg}) -----------------------
 
-type humanReq struct {
-	Text      string `json:"text"`
-	Type      string `json:"type"`
-	Interrupt bool   `json:"interrupt"`
+type sidReq struct {
 	SessionID string `json:"sessionid"`
+	// Keep ignoring unknown session_token values of any type in legacy mode.
+	SessionToken json.RawMessage `json:"session_token"`
 }
 
-func (s *Server) handleHuman(w http.ResponseWriter, r *http.Request) {
-	var req humanReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, err.Error())
-		return
+// readSession handles controls whose only required inputs are credentials.
+func (s *Server) readSession(w http.ResponseWriter, r *http.Request) *session.Session {
+	var req sidReq
+	err := json.NewDecoder(r.Body).Decode(&req)
+	return s.controlSession(w, req, err)
+}
+
+func (s *Server) controlSession(w http.ResponseWriter, req sidReq, decodeErr error) *session.Session {
+	if s.requireSessionToken {
+		var token string
+		if decodeErr == nil && json.Unmarshal(req.SessionToken, &token) == nil {
+			if sess := s.mgr.GetWithToken(req.SessionID, token); sess != nil {
+				return sess
+			}
+		}
+		// Do not reveal whether a guessed ID is live or belongs to the console.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		jsonError(w, "invalid session token")
+		return nil
+	}
+	if decodeErr != nil {
+		jsonError(w, decodeErr.Error())
+		return nil
 	}
 	sess := s.mgr.Get(req.SessionID)
 	if sess == nil {
 		jsonError(w, "session not found")
+	}
+	return sess
+}
+
+type humanReq struct {
+	sidReq
+	Text      string `json:"text"`
+	Type      string `json:"type"`
+	Interrupt bool   `json:"interrupt"`
+}
+
+func (s *Server) handleHuman(w http.ResponseWriter, r *http.Request) {
+	var req humanReq
+	err := json.NewDecoder(r.Body).Decode(&req)
+	sess := s.controlSession(w, req.sidReq, err)
+	if sess == nil {
 		return
 	}
 	if req.Interrupt {
@@ -149,19 +213,9 @@ func (s *Server) handleHuman(w http.ResponseWriter, r *http.Request) {
 	jsonOK(w, nil)
 }
 
-type sidReq struct {
-	SessionID string `json:"sessionid"`
-}
-
 func (s *Server) handleInterrupt(w http.ResponseWriter, r *http.Request) {
-	var req sidReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, err.Error())
-		return
-	}
-	sess := s.mgr.Get(req.SessionID)
+	sess := s.readSession(w, r)
 	if sess == nil {
-		jsonError(w, "session not found")
 		return
 	}
 	sess.Interrupt()
@@ -169,20 +223,17 @@ func (s *Server) handleInterrupt(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleIsSpeaking(w http.ResponseWriter, r *http.Request) {
-	var req sidReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, err.Error())
-		return
-	}
-	sess := s.mgr.Get(req.SessionID)
+	sess := s.readSession(w, r)
 	if sess == nil {
-		jsonError(w, "session not found")
 		return
 	}
 	jsonOK(w, sess.IsSpeaking())
 }
 
 func (s *Server) handleSetAudiotype(w http.ResponseWriter, r *http.Request) {
+	if s.requireSessionToken && s.readSession(w, r) == nil {
+		return
+	}
 	// P2 placeholder (action orchestration is not wired through the engine yet).
 	jsonOK(w, nil)
 }
@@ -198,19 +249,15 @@ func (s *Server) handleActions(w http.ResponseWriter, r *http.Request) {
 }
 
 type actionReq struct {
-	SessionID string `json:"sessionid"`
-	Action    string `json:"action"`
+	sidReq
+	Action string `json:"action"`
 }
 
 func (s *Server) handleAction(w http.ResponseWriter, r *http.Request) {
 	var req actionReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, err.Error())
-		return
-	}
-	sess := s.mgr.Get(req.SessionID)
+	err := json.NewDecoder(r.Body).Decode(&req)
+	sess := s.controlSession(w, req.sidReq, err)
 	if sess == nil {
-		jsonError(w, "session not found")
 		return
 	}
 	if err := sess.PlayAction(req.Action); err != nil {
@@ -364,7 +411,7 @@ func (s *Server) handleChannelOffer(w http.ResponseWriter, r *http.Request) {
 	}
 
 	release := func() { s.channels.Release(ch.ID, sid) }
-	answer, gotID, err := s.mgr.CreateFromOfferChannel(req.SDP, sid, bundle, release)
+	answer, gotID, token, err := s.mgr.CreateVisitor(req.SDP, sid, bundle, release, s.requireSessionToken)
 	if err != nil {
 		s.channels.Release(ch.ID, sid) // session never created -> hook won't fire
 		if errors.Is(err, rtc.ErrAudioOffer) {
@@ -380,7 +427,7 @@ func (s *Server) handleChannelOffer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	log.Printf("[channel %s] session %s created", ch.Slug, gotID)
-	writeJSON(w, offerResp{SDP: answer, Type: "answer", SessionID: gotID})
+	writeAnswer(w, answer, gotID, token)
 }
 
 // originAllowed checks the request's Origin (falling back to Referer) host

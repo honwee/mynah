@@ -77,6 +77,18 @@ new Mynah({ endpoint, slug, token, mic = true, chroma = true, bg })
 `state`（引擎状态机）、`tool` `{name, arguments, blocking}`、
 `connected` `{mic, sessionId}`、`disconnected`、`error` `{kind, title, message}`。
 
+### 会话控制令牌
+
+服务端的 `--require-session-token` 默认关闭。开启前请先更新 SDK 和自定义客户端，
+否则旧客户端即使连接成功，也无法控制会话。
+
+构造参数 `token` 用于访问频道。若 `/offer` 或 `/channel/offer` 返回 `session_token`，
+SDK 会在 `ask()`、`say()` 和 `interrupt()` 的 JSON 请求体里随 `sessionid` 一起发送。
+服务端未返回会话令牌时，请求体保持原样。宿主无需传入或保存会话令牌。
+
+SDK 只在内存里保留当前连接的会话令牌，连接失败或断开时清除，不写入 URL、浏览器
+存储或事件。控制请求被拒绝时，可通过返回的 `Response.status` 检查 HTTP 401。
+
 ### 声明式写法
 
 ```html

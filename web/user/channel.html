@@ -321,7 +321,7 @@
         document.documentElement.getAttribute("data-pl-theme") === "dark" ? "dark" : "light");
       const [mini, setMini] = useState(false);
 
-      const pcRef = useRef(null), dcRef = useRef(null), sidRef = useRef(null);
+      const pcRef = useRef(null), dcRef = useRef(null), sessionRef = useRef(null);
       const micStreamRef = useRef(null), videoRef = useRef(null);
       const canvasRef = useRef(null), keyerRef = useRef(null);
       const accRef = useRef(""), seqRef = useRef(0), msgsEndRef = useRef(null);
@@ -399,9 +399,7 @@
       }, []);
 
       // ── connect (WebRTC; same signaling contract) ──
-      const start = useCallback(async () => {
-        const pc = new RTCPeerConnection({ iceServers: [] });
-        pcRef.current = pc;
+      const start = async (pc) => {
         const dc = pc.createDataChannel("chat", { ordered: true });
         dc.onmessage = (ev) => onDC(ev.data);
         dcRef.current = dc;
@@ -417,24 +415,26 @@
 
         pc.ontrack = (ev) => { if (ev.streams && ev.streams[0] && videoRef.current) videoRef.current.srcObject = ev.streams[0]; };
         pc.onconnectionstatechange = () => {
+          if (pcRef.current !== pc) return;
           const st = pc.connectionState;
           if (st === "connected") onConnected(mic);
-          else if (st === "failed" || st === "closed" || st === "disconnected") { if (connectedRef.current) teardown(); }
+          else if (st === "failed" || st === "closed" || st === "disconnected") teardown();
         };
 
         const offer = await pc.createOffer(); await pc.setLocalDescription(offer); await waitIce(pc);
+        if (pcRef.current !== pc) return;
         const res = await fetch("/channel/offer", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type, slug: SLUG, token: TOKEN }),
         });
         if (!res.ok) { const e = new Error("offer rejected"); e.status = res.status; throw e; }
         const ans = await res.json();
-        sidRef.current = ans.sessionid;
+        if (pcRef.current !== pc) return;
+        if (!ans.sessionid) throw new Error("Missing session ID");
+        sessionRef.current = { sessionid: ans.sessionid };
+        if (typeof ans.session_token === "string" && ans.session_token) sessionRef.current.session_token = ans.session_token;
         await pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
-      }, [micPref, onDC]);
-
-      const connectedRef = useRef(false);
-      useEffect(() => { connectedRef.current = connected; }, [connected]);
+      };
 
       function waitIce(pc) {
         if (pc.iceGatheringState === "complete") return Promise.resolve();
@@ -448,11 +448,16 @@
         setMicAvailable(mic); setMicOn(mic);
       }
 
-      const handleConnect = () => {
-        if (connecting || connected) return;
+      const handleConnect = async () => {
+        if (connecting || connected || pcRef.current) return;
         setConnecting(true);
-        start().catch((e) => {
-          setConnecting(false);
+        let pc = null;
+        try {
+          pc = pcRef.current = new RTCPeerConnection({ iceServers: [] });
+          await start(pc);
+        } catch (e) {
+          if (pcRef.current !== pc) return;
+          teardown();
           const s = e && e.status;
           const M = { 401: ["需要访问令牌", "此频道受令牌保护，请使用包含密钥的完整分享链接。"],
                       403: ["访问受限", "当前来源或网络不在该频道的允许范围内。"],
@@ -460,42 +465,51 @@
                       429: ["当前访问人数较多", "频道已达并发上限，请稍后再试。"],
                       503: ["数字人正忙", "当前所有数字人都在通话中，请稍后再试。"] };
           if (M[s]) { setErrInfo({ title: M[s][0], msg: M[s][1] }); setStatus("error"); }
-          else Toast.error({ content: (e && e.message) || "无法建立连接，请重试。" });
-        });
+          else Toast.error({ content: "无法建立连接，请重试。" });
+        }
       };
 
       function teardown() {
-        try { if (pcRef.current) pcRef.current.close(); } catch (e) {}
+        const pc = pcRef.current;
+        pcRef.current = null; dcRef.current = null; sessionRef.current = null;
+        try { if (pc) pc.close(); } catch (e) {}
         if (micStreamRef.current) { micStreamRef.current.getTracks().forEach((t) => t.stop()); micStreamRef.current = null; }
-        pcRef.current = null; dcRef.current = null; sidRef.current = null;
         setConnected(false); setConnecting(false); setMicOn(false); setMicAvailable(false);
         setSpeaking(false); setThinking(false); accRef.current = ""; setMessages([]); setMini(false);
         if (videoRef.current) videoRef.current.srcObject = null;
       }
 
+      async function postControl(path, fields) {
+        if (!sessionRef.current) return;
+        const pc = pcRef.current;
+        try {
+          const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ ...fields, ...sessionRef.current }) });
+          if (pcRef.current !== pc) return;
+          if (res.status === 401) {
+            teardown();
+            Toast.error({ content: "会话已失效，请重新连接。" });
+          } else if (!res.ok && path === "/human") setThinking(false);
+        } catch {
+          if (pcRef.current === pc && path === "/human") setThinking(false);
+        }
+      }
       const sendText = (text) => {
-        if (!sidRef.current || !text) return;
+        if (!sessionRef.current || !text) return;
         pushMsg("user", text); setThinking(true);
-        fetch("/human", { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ text, type: "chat", interrupt: true, sessionid: sidRef.current }) })
-          .catch(() => setThinking(false));
+        postControl("/human", { text, type: "chat", interrupt: true });
       };
       const [draft, setDraft] = useState("");
       const handleSend = () => { const t = draft.trim(); if (!t) return; setDraft(""); sendText(t); };
-      const handleInterrupt = () => {
-        if (!sidRef.current) return;
-        fetch("/interrupt_talk", { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionid: sidRef.current }) }).catch(() => {});
-      };
+      const handleInterrupt = () => postControl("/interrupt_talk");
       // 动作编排演示：触发一次性动作片（待机时播放，播完自动回待机）
       const actions = (cfg && Array.isArray(cfg.actions)) ? cfg.actions : [];
       const ACTION_LABELS = { wave: "挥手", nod: "点头", open: "摊手", point: "指引" };
       const [actBusy, setActBusy] = useState(null);
       const playAction = (id) => {
-        if (!sidRef.current || actBusy) return;
+        if (!sessionRef.current || actBusy) return;
         setActBusy(id);
-        fetch("/action", { method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ sessionid: sidRef.current, action: id }) }).catch(() => {});
+        postControl("/action", { action: id });
         setTimeout(() => setActBusy(null), 3000);
       };
       const toggleMic = () => {

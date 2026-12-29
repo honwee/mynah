@@ -175,12 +175,15 @@ func testAudioVisitor(t *testing.T, m *Manager) chatTiming {
 	sdp := pc.LocalDescription().SDP
 	bundle := &ClientBundle{AudioOnly: true, Greeting: "Welcome", TTS: tts.New(server.URL, "", 0), LLM: replyLLM{}}
 	var releases atomic.Int32
-	answer, id, err := m.CreateFromOfferChannel(sdp, m.NextSessionID(), bundle, func() { releases.Add(1) })
+	answer, id, token, err := m.CreateVisitor(sdp, m.NextSessionID(), bundle, func() { releases.Add(1) }, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer m.KickSession(id)
-	s := m.Get(id)
+	s := m.GetWithToken(id, token)
+	if token == "" || s == nil || m.GetWithToken(id, "") != nil {
+		t.Fatal("audio-only session did not require its own capability")
+	}
 	if s.stream != nil || s.peer.Video != nil || s.idleSet != nil || len(s.peer.PC.GetTransceivers()) != 1 || strings.Contains(answer, "m=video") {
 		t.Fatal("expected exactly one audio transceiver and no worker resources")
 	}
@@ -306,6 +309,9 @@ func testAudioVisitor(t *testing.T, m *Manager) chatTiming {
 		}
 	}
 	m.KickSession(id)
+	if m.GetWithToken(id, token) != nil || s.tokenDigest != nil {
+		t.Fatal("audio-only capability survived teardown")
+	}
 	if m.KickSession(id) || releases.Load() != 1 {
 		t.Fatalf("releases: %d", releases.Load())
 	}
@@ -381,6 +387,15 @@ func TestAudioOfferCannotBypassWorker(t *testing.T) {
 	}
 	if _, _, err := m.CreateFromOfferChannel(offer.SDP, m.NextSessionID(), &ClientBundle{}, nil); !errors.Is(err, ErrNoFreeWorker) {
 		t.Fatalf("default channel bypassed worker pool: %v", err)
+	}
+}
+
+func TestAudioOnlyTokenRollback(t *testing.T) {
+	m := NewManager(nil, nil, nil)
+	sid := m.NextSessionID()
+	_, _, token, err := m.CreateVisitor("invalid", sid, &ClientBundle{AudioOnly: true}, nil, true)
+	if !errors.Is(err, rtc.ErrAudioOffer) || token != "" || m.Get(sid) != nil {
+		t.Fatal("expected failed audio negotiation without a registered session or capability")
 	}
 }
 

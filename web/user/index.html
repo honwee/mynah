@@ -175,7 +175,7 @@
 
 <script>
 let pc = null;
-let sessionid = null;
+let session = null;
 
 // Published channel: when this page is opened at /channel/<slug>, the WebRTC
 // offer goes to /channel/offer with the slug + optional token (?k=...) and the
@@ -196,9 +196,12 @@ function updateStatus(connected) {
     }
 }
 
-function setSessionId(sid) {
-    sessionid = sid;
-    document.getElementById('sessionIdDisplay').textContent = 'SID: ' + (sid || '-');
+function setSession(answer) {
+    session = answer?.sessionid ? { sessionid: String(answer.sessionid) } : null;
+    if (session && typeof answer.session_token === 'string' && answer.session_token) {
+        session.session_token = answer.session_token;
+    }
+    document.getElementById('sessionIdDisplay').textContent = 'SID: ' + (session?.sessionid || '-');
 }
 
 // ─── WebRTC ────────────────────────────────────────────────
@@ -216,8 +219,8 @@ function setMicBadge(on) {
     }
 }
 
-function negotiate() {
-    pc.addTransceiver('video', { direction: 'recvonly' });
+function negotiate(peer) {
+    peer.addTransceiver('video', { direction: 'recvonly' });
     // voice mode: capture the mic and send it up; the server VAD+ASR pipeline
     // turns each utterance into a chat turn (and speech onset barges in).
     const micWanted = document.getElementById('useMic').checked;
@@ -230,34 +233,33 @@ function negotiate() {
     const micPromise = (micWanted && micAvailable)
         ? navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })
             .then(stream => {
+                if (pc !== peer) return stream.getTracks().forEach(t => t.stop());
                 micStream = stream;
-                pc.addTransceiver(stream.getAudioTracks()[0], { direction: 'sendrecv', streams: [stream] });
+                peer.addTransceiver(stream.getAudioTracks()[0], { direction: 'sendrecv', streams: [stream] });
                 setMicBadge(true);
             })
             .catch(e => {
+                if (pc !== peer) return;
                 console.warn('mic unavailable, falling back to recvonly:', e);
-                pc.addTransceiver('audio', { direction: 'recvonly' });
+                peer.addTransceiver('audio', { direction: 'recvonly' });
                 setMicBadge(false);
             })
-        : Promise.resolve().then(() => { pc.addTransceiver('audio', { direction: 'recvonly' }); });
+        : Promise.resolve().then(() => { peer.addTransceiver('audio', { direction: 'recvonly' }); });
 
-    return micPromise.then(() => pc.createOffer()).then(offer => pc.setLocalDescription(offer)).then(() => {
+    return micPromise.then(() => peer.createOffer()).then(offer => peer.setLocalDescription(offer)).then(() => {
         return new Promise(resolve => {
-            if (pc.iceGatheringState === 'complete') resolve();
+            if (peer.iceGatheringState === 'complete') resolve();
             else {
-                const check = () => { if (pc.iceGatheringState === 'complete') { pc.removeEventListener('icegatheringstatechange', check); resolve(); } };
-                pc.addEventListener('icegatheringstatechange', check);
+                const check = () => { if (peer.iceGatheringState === 'complete') { peer.removeEventListener('icegatheringstatechange', check); resolve(); } };
+                peer.addEventListener('icegatheringstatechange', check);
             }
         });
     }).then(() => {
-        const offer = pc.localDescription;
+        if (pc !== peer) return;
+        const offer = peer.localDescription;
         if (channelSlug) {
             const body = { sdp: offer.sdp, type: offer.type, slug: channelSlug, token: channelToken };
-            return fetch('/channel/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
-                .then(res => {
-                    if (!res.ok) return res.text().then(t => { throw { status: res.status, text: t }; });
-                    return res;
-                });
+            return fetch('/channel/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         }
         const body = {
             sdp: offer.sdp,
@@ -267,11 +269,17 @@ function negotiate() {
             reftext: document.getElementById('offerRefText').value || undefined,
         };
         return fetch('/offer', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    }).then(res => res.json()).then(answer => {
-        if (answer.sessionid) setSessionId(answer.sessionid);
-        return pc.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: answer.sdp }));
+    }).then(async res => {
+        if (pc !== peer) return;
+        if (!res.ok) throw { status: res.status };
+        const answer = await res.json();
+        if (pc !== peer) return;
+        if (!answer?.sessionid) throw new Error('Missing session ID');
+        await peer.setRemoteDescription(new RTCSessionDescription({ type: 'answer', sdp: answer.sdp }));
+        if (pc === peer) setSession(answer);
     }).catch(e => {
-        console.error('Negotiation error:', e);
+        if (pc !== peer) return;
+        stop();
         if (e && e.status) {
             const msg = {
                 401: '链接无效或缺少访问令牌',
@@ -280,87 +288,94 @@ function negotiate() {
                 429: '当前访问人数已满，请稍后再试',
             }[e.status] || ('连接失败 (' + e.status + ')');
             alert(msg);
-            stop();
-        }
+        } else alert('无法建立连接，请重试。');
     });
 }
 
 function start() {
+    if (pc) stop();
     const config = { sdpSemantics: 'unified-plan' };
     if (document.getElementById('use-stun')?.checked) {
         config.iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
     }
-    pc = new RTCPeerConnection(config);
-    pc.addEventListener('track', evt => {
+    const peer = pc = new RTCPeerConnection(config);
+    peer.addEventListener('track', evt => {
+        if (pc !== peer) return;
         if (evt.track.kind === 'video') document.getElementById('video').srcObject = evt.streams[0];
         else document.getElementById('audio').srcObject = evt.streams[0];
     });
-    pc.addEventListener('connectionstatechange', () => {
-        if (pc.connectionState === 'connected') updateStatus(true);
-        else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') { updateStatus(false); setSessionId(null); }
+    peer.addEventListener('connectionstatechange', () => {
+        if (pc !== peer) return;
+        if (peer.connectionState === 'connected') updateStatus(true);
+        else if (['disconnected', 'failed', 'closed'].includes(peer.connectionState)) stop();
     });
-    negotiate();
+    negotiate(peer);
     document.getElementById('btnStart').style.display = 'none';
     document.getElementById('btnStop').style.display = 'inline-block';
 }
 
 function stop() {
+    const peer = pc;
+    pc = null;
+    setSession(null);
     if (micStream) { micStream.getTracks().forEach(t => t.stop()); micStream = null; }
-    if (pc) { pc.close(); pc = null; }
+    if (peer) peer.close();
     updateStatus(false);
-    setSessionId(null);
     document.getElementById('btnStart').style.display = 'inline-block';
     document.getElementById('btnStop').style.display = 'none';
     document.getElementById('video').srcObject = null;
     document.getElementById('audio').srcObject = null;
 }
 
+async function postControl(path, fields) {
+    if (!session) return;
+    const peer = pc;
+    try {
+        const res = await fetch(path, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ...fields, ...session }),
+        });
+        if (pc !== peer) return;
+        if (res.status === 401) {
+            stop();
+            return alert('会话已失效，请重新连接。');
+        }
+        if (!res.ok) return alert('请求失败，请重试。');
+        const reply = await res.json();
+        if (pc === peer) return reply;
+    } catch {
+        if (pc === peer) alert('请求失败，请重试。');
+    }
+}
+
 // ─── Text ──────────────────────────────────────────────────
-function sendText() {
+async function sendText() {
     const text = document.getElementById('txtMessage').value;
     const type = document.getElementById('txtType').value;
     const interrupt = document.getElementById('txtInterrupt').checked;
-    if (!text || !sessionid) return alert('请先连接 WebRTC');
-
-    fetch('/human', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, type, interrupt, sessionid: String(sessionid) }),
-    }).then(r => r.json()).then(d => {
-        console.log('human:', d);
-        document.getElementById('txtMessage').value = '';
-    });
+    if (!text || !session) return alert('请先连接 WebRTC');
+    const reply = await postControl('/human', { text, type, interrupt });
+    if (reply?.code === 0) document.getElementById('txtMessage').value = '';
 }
 
 // ─── Interrupt ─────────────────────────────────────────────
 function interrupt() {
-    if (!sessionid) return;
-    fetch('/interrupt_talk', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionid: String(sessionid) }),
-    }).then(r => r.json()).then(d => console.log('interrupt:', d));
+    postControl('/interrupt_talk');
 }
 
 // ─── Speaking Status ───────────────────────────────────────
-function checkSpeaking() {
-    if (!sessionid) return alert('请先连接 WebRTC');
-    fetch('/is_speaking', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ sessionid: String(sessionid) }),
-    }).then(r => r.json()).then(d => alert('Speaking: ' + JSON.stringify(d.data)));
+async function checkSpeaking() {
+    if (!session) return alert('请先连接 WebRTC');
+    const reply = await postControl('/is_speaking');
+    if (typeof reply?.data === 'boolean') alert('Speaking: ' + reply.data);
 }
 
 // ─── Audiotype ─────────────────────────────────────────────
 function setAudiotype() {
-    if (!sessionid) return alert('请先连接 WebRTC');
+    if (!session) return alert('请先连接 WebRTC');
     const val = parseInt(document.getElementById('audiotypeVal').value) || 0;
-    fetch('/set_audiotype', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ audiotype: val, sessionid: String(sessionid) }),
-    }).then(r => r.json()).then(d => console.log('set_audiotype:', d));
+    postControl('/set_audiotype', { audiotype: val });
 }
 
 </script>
