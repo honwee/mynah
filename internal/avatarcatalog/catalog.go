@@ -7,6 +7,7 @@
 package avatarcatalog
 
 import (
+	"fmt"
 	"path"
 	"strings"
 	"sync"
@@ -19,10 +20,8 @@ type Preset struct {
 	Name string // console display label
 	File string // basename under the avatar-assets dir; "" = no override (worker keeps its boot --avatar)
 	// Engine is which engine can actually render this portrait, or "" for
-	// "any". A single JPEG is FlashHead-shaped material: MuseTalk wants a baked
-	// directory and, handed a file path, logs "unknown avatar" and keeps the
-	// face it booted with — so on a mixed pool an unattributed portrait means
-	// the visitor meets whichever person the dispatcher happened to pick.
+	// "any". FlashHead takes a portrait file, MuseTalk a baked directory.
+	// A mixed pool needs the engine to dispatch to a compatible worker.
 	Engine string
 }
 
@@ -36,8 +35,7 @@ type Preset struct {
 // config.avatar.current, so on the many deployments that never picked a face it
 // means "whatever this worker boots with" rather than an intent — binding it to
 // flashhead would refuse every session on a musetalk-only pool. Any portrait an
-// operator picks DELIBERATELY is attributed, because there the wrong engine
-// silently shows the wrong person.
+// operator picks DELIBERATELY is attributed to its compatible engine.
 var Builtins = []Preset{
 	{ID: "default", Name: "默认", File: "mynah-default.jpg"},
 	{ID: "f", Name: "F", File: "mynah-f.jpg", Engine: "flashhead"},
@@ -55,13 +53,11 @@ var Builtins = []Preset{
 
 // Resolve maps a stored avatar id to a worker-readable cond_image path.
 // assetsDir is the avatar-assets base dir as the worker sees it (e.g.
-// /app/workers/avatar/assets). It returns "" — meaning "no override, keep the
-// worker's currently-loaded avatar" — only for the empty id and for ids it does
-// not know (unknown ids and "trained:<jobId>" likenesses, which the EE overlay
-// resolves, not here). Known built-ins (including "default") resolve to their
-// packaged portrait so the catalog is fully bidirectional. Returned paths
-// always use forward slashes (container paths), even when cored runs on a
-// non-Linux dev host.
+// /app/workers/avatar/assets). It returns "" for empty or unrecognized ids,
+// including "trained:<jobId>" likenesses resolved by the EE overlay.
+// Known built-ins (including "default") resolve to their packaged portrait.
+// Paths always use forward slashes (container paths), even when cored runs on
+// a non-Linux dev host.
 func Resolve(id, assetsDir string) string {
 	id = strings.TrimSpace(id)
 	if id == "" {
@@ -72,7 +68,7 @@ func Resolve(id, assetsDir string) string {
 			return path.Join(assetsDir, p.File)
 		}
 	}
-	return "" // trained:* and unknown ids: no override (EE/fallback territory)
+	return ""
 }
 
 // ---- baked avatars ----------------------------------------------------------
@@ -124,8 +120,9 @@ func BakedAvatars() []Baked {
 }
 
 // ResolveAny maps any avatar id to the cond_image value the worker expects:
-// a portrait path for built-ins, a bake directory for "bake:*". Returns "" for
-// ids it does not know, which the worker reads as "keep your current avatar".
+// a portrait path for built-ins, a bake directory for "bake:*". A catalog miss
+// returns "" so other resolvers can try. Session start must call
+// ValidateResolution after all lookups.
 func ResolveAny(id, assetsDir string) string {
 	id = strings.TrimSpace(id)
 	if after, isBake := strings.CutPrefix(id, BakedPrefix); isBake {
@@ -141,16 +138,24 @@ func ResolveAny(id, assetsDir string) string {
 	return Resolve(id, assetsDir)
 }
 
+// ValidateResolution prevents a failed explicit selection from reusing the
+// worker's previous avatar. Only the empty id and the engine-neutral "default"
+// may leave the worker without an override.
+func ValidateResolution(id, source string) error {
+	id = strings.TrimSpace(id)
+	if id != "" && id != "default" && strings.TrimSpace(source) == "" {
+		return fmt.Errorf("cannot resolve avatar %q", id)
+	}
+	return nil
+}
+
 // EngineFor reports which engine an avatar id needs, "" for ids that carry no
 // engine intent (unknown/trained ids, and "default" — see Builtins).
 //
 // This is the single source of engine attribution: the channel registry derives
 // a channel's engine from it, the concurrency quota counts per engine with it,
-// and session dispatch filters the worker pool by it. On a mixed pool an
-// unattributed avatar is not an error but a coin flip — a MuseTalk worker handed
-// a portrait file logs "unknown avatar" and keeps its own face — so anything
-// whose engine IS knowable must be attributed here rather than at any one of the
-// three call sites.
+// and session dispatch filters the worker pool by it. Any avatar with a known
+// engine must be attributed here so all three use the same binding.
 func EngineFor(id string) string {
 	id = strings.TrimSpace(id)
 	if id == "" {

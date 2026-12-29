@@ -74,6 +74,7 @@ from flashhead_engine import FlashHeadEngine            # noqa: E402
 from flash_head.inference import get_infer_params       # noqa: E402
 from avatarengine.v1 import avatarengine_pb2 as pb      # noqa: E402
 from avatarengine.v1 import avatarengine_pb2_grpc as pbg  # noqa: E402
+from avatar_common import read_session_spec             # noqa: E402
 
 
 def scale_bitrate(base, w, h, ref=512 * 512):
@@ -264,6 +265,8 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
         # mid-session — the engine is single-session, guarded by self._lock). Same
         # cond_image as already-loaded = no-op, so steady-state sessions pay nothing.
         self.loaded_avatar = avatar_path
+        self._boot_avatar = avatar_path
+        self._boot_blend = blend_path
         self.use_face_crop = use_face_crop
         # Half-body presenter: the engine still generates a 512 face; we paste it
         # back onto a static head-to-waist canvas (e.g. 720x1280) at the persisted
@@ -283,28 +286,39 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
 
     def _reconfigure_halfbody(self, cond_image, blend_path=None, boot=False):
         """(Re)configure half-body compositing for a cond image. A half-body cond
-        is <base>.halfbody.png with a sibling <base>.blend.npz: when present we
-        paste speech faces onto that canvas and the wire/encoder dims become the
-        canvas size. Anything else clears half-body mode (legacy 512 output).
+        is <base>.halfbody.png and requires a sibling <base>.blend.npz. We
+        paste speech faces onto that canvas and the wire/encoder dims become
+        the canvas size. Ordinary portraits use legacy face-only output.
         Called under self._lock at session start (before the encoder is built), so
         self.W/self.H are stable for the whole session. This is what lets ONE prod
         worker serve any avatar — 512 or half-body — by cond_image alone."""
         if blend_path is None and cond_image.endswith(".halfbody.png"):
             blend_path = cond_image[:-len(".halfbody.png")] + ".blend.npz"
-        if blend_path and os.path.exists(blend_path):
+        if blend_path:
             from halfbody import load_blend, composite_halfbody
             body = cv2.imread(cond_image)
-            if body is not None:
-                self.body_bgr = body
-                self._blend = load_blend(blend_path)
-                self._composite = composite_halfbody
-                self.H, self.W = body.shape[0], body.shape[1]
-                log.info("half-body avatar: canvas=%dx%d cond=%s face_box=%s",
-                         self.W, self.H, cond_image, self._blend["face_box"])
-                return
-            if boot:
-                raise SystemExit(f"--halfbody not readable: {cond_image}")
-        # legacy 512 face avatar (or missing/unreadable blend): clear half-body
+            if body is None:
+                if boot:
+                    raise SystemExit(f"--halfbody not readable: {cond_image}")
+                raise ValueError(f"unreadable half-body avatar: {cond_image}")
+            blend = load_blend(blend_path)
+            h, w = body.shape[:2]
+            x, y, x1, y1 = blend["face_box"]
+            xs, ys, xe, ye = blend["crop_box"]
+            if (not (0 <= x < x1 <= w and 0 <= y < y1 <= h)
+                    or blend["mask"].shape != (ye - ys, xe - xs)):
+                raise ValueError(f"half-body blend does not fit avatar: {cond_image}")
+            self.body_bgr = body
+            self._blend = blend
+            self._composite = composite_halfbody
+            self.H, self.W = h, w
+            log.info("half-body avatar: canvas=%dx%d cond=%s face_box=%s",
+                     self.W, self.H, cond_image, blend["face_box"])
+            return
+        # Legacy face-only avatar.
+        self._clear_halfbody()
+
+    def _clear_halfbody(self):
         self.body_bgr = None
         self._composite = None
         self._blend = None
@@ -331,29 +345,41 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
         return cond_image, use_face_crop
 
     def _ensure_avatar(self, cond_image):
-        """Load cond_image as the speaking avatar if it differs from the current
-        one. Called at session start under self._lock. Best-effort: a bad path is
-        logged and the current avatar is kept (the session still runs)."""
+        """Commit the new face and canvas together under the session lock."""
         cond_image = (cond_image or "").strip()
-        if not cond_image or cond_image == self.loaded_avatar:
-            return
-        if not os.path.exists(cond_image):
-            log.warning("cond_image not found, keeping current avatar: %s", cond_image)
+        if not cond_image:
+            if self.loaded_avatar is not None:
+                return
+            # A failed switch may have mutated the pipeline. An empty override
+            # can only resume after a known-good load.
+            cond_image = self._boot_avatar
+        if not os.path.isfile(cond_image):
+            raise FileNotFoundError(f"avatar image not found: {cond_image}")
+        if cond_image == self.loaded_avatar:
             return
         t = time.time()
-        try:
-            ec, fc = self.engine_cond(cond_image, self.use_face_crop)
-            self.engine.load_avatar(ec, use_face_crop=fc)
-            self.engine.warmup(n_chunks=1)
-        except Exception as e:  # noqa: BLE001
-            log.warning("load_avatar(%s) failed, keeping current: %s", cond_image, e)
-            return
+        ec, fc = self.engine_cond(cond_image, self.use_face_crop)
+        # load_avatar can change the pipeline before it fails. Never allow a
+        # cache hit until load, warmup and the optional blend all succeed.
+        self.loaded_avatar = None
+        self.engine.load_avatar(ec, use_face_crop=fc)
+        self.engine.warmup(n_chunks=1)
+        if cond_image == self._boot_avatar and self.halfbody_png:
+            self._reconfigure_halfbody(self.halfbody_png, self._boot_blend)
+        else:
+            self._reconfigure_halfbody(cond_image)
         self.loaded_avatar = cond_image
-        # Lockstep: a half-body cond brings its own canvas+blend (and dims). Switch
-        # them together so speech frames composite onto the right body. Runs under
-        # the same self._lock as the engine reload, at session start.
-        self._reconfigure_halfbody(cond_image)
         log.info("avatar switched to %s in %.1fs", cond_image, time.time() - t)
+
+    def _start_session(self, spec):
+        try:
+            self._ensure_avatar(spec.cond_image)
+            # FlashHead reapplies the avatar here, even on a cache hit.
+            self.engine.start_session(spec.session_id or "s", av_chunks=True)
+        except (Exception, SystemExit):
+            self.loaded_avatar = None
+            self._clear_halfbody()
+            raise
 
     def Health(self, request, context):
         return pb.HealthReply(ready=True, detail="flashhead avatar engine")
@@ -363,32 +389,19 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
             yield pb.ServerFrame(error=pb.EngineError(message="engine busy"))
             return
         engine = self.engine
-        started = threading.Event()
+        requests = iter(request_iterator)
         closing = threading.Event()
 
         spk_lock = threading.Lock()
         spk = {"buf": np.zeros(0, dtype=np.float32), "arrived": 0.0, "last_rx": 0.0}
         force_kf = {"v": False}
         intr = {"epoch": 0, "t": 0.0}
-        idle_local = {"v": False}
-        vcodec = {"v": "vp8"}
 
         def consume():
             try:
-                for cf in request_iterator:
+                for cf in requests:
                     which = cf.WhichOneof("msg")
-                    if which == "start":
-                        idle_local["v"] = bool(cf.start.idle_local)
-                        if cf.start.video_codec:
-                            vcodec["v"] = cf.start.video_codec
-                        # Phase B 换人: switch the speaking avatar if this session
-                        # asks for a different cond_image (before the engine starts).
-                        self._ensure_avatar(cf.start.cond_image)
-                        engine.start_session(cf.start.session_id or "s", av_chunks=True)
-                        started.set()
-                        log.info("session started: %s (av_chunks, idle_local=%s, codec=%s, avatar=%s)",
-                                 cf.start.session_id, idle_local["v"], vcodec["v"], self.loaded_avatar)
-                    elif which == "audio":
+                    if which == "audio":
                         pcm = np.frombuffer(cf.audio.pcm_f32le_16k, dtype=np.float32)
                         now = time.monotonic()
                         with spk_lock:
@@ -422,23 +435,31 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
             finally:
                 closing.set()
 
-        ct = threading.Thread(target=consume, daemon=True)
-        ct.start()
         venc = aenc = None
         try:
-            if not started.wait(timeout=30):
-                yield pb.ServerFrame(error=pb.EngineError(message="no SessionSpec received"))
+            try:
+                spec = read_session_spec(requests)
+                self._start_session(spec)
+            except (Exception, SystemExit) as exc:
+                log.exception("avatar session start failed")
+                yield pb.ServerFrame(error=pb.EngineError(message=f"avatar session start failed: {exc}"))
                 return
 
+            ilocal = spec.idle_local
+            vcodec = spec.video_codec or "vp8"
+            log.info("session started: %s (av_chunks, idle_local=%s, codec=%s)",
+                     spec.session_id, ilocal, vcodec)
+            threading.Thread(target=consume, daemon=True).start()
             yield pb.ServerFrame(ready=pb.Ready(width=self.W, height=self.H,
                                                 fps=self.FPS, sample_rate=self.SR))
 
-            if vcodec["v"] == "h264":
+            if vcodec == "h264":
                 venc = H264StreamEncoder(self.W, self.H, self.FPS, codec=self.h264_codec)
             else:
                 venc = VP8StreamEncoder(self.W, self.H, self.FPS)
             aenc = OpusStreamEncoder(self.SR)
-            idle = self.idle_frames
+            # The worker's optional baked loop belongs only to the boot face.
+            idle = self.idle_frames if self.loaded_avatar == self._boot_avatar else []
             n_idle = len(idle)
             idle_idx, idle_dir = 0, 1
             tick = 1.0 / self.FPS
@@ -453,7 +474,6 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
             last_push = 0.0
             seen_epoch = 0
             prev_idle = True
-            ilocal = idle_local["v"]
             end_sent = True   # idle_local: SpeechEnd already delivered for the turn
 
             def emit_audio(pcm):
@@ -469,7 +489,7 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
                 for enc in venc.encode(rgb, force_kf=kf):
                     yield pb.ServerFrame(video=pb.VideoFrame(
                         idx=vframes, gen=int(gen), width=self.W, height=self.H,
-                        pix_fmt=vcodec["v"], data=enc))
+                        pix_fmt=vcodec, data=enc))
                     vframes += 1
 
             def feed():
@@ -595,8 +615,10 @@ class AvatarEngineServicer(pbg.AvatarEngineServicer):
                 venc.close()
             if aenc is not None:
                 aenc.close()
-            engine.close_session()
-            self._lock.release()
+            try:
+                engine.close_session()
+            finally:
+                self._lock.release()
 
 
 def main():

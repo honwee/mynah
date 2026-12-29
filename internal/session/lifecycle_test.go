@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -35,6 +36,7 @@ type lifecycleStream struct {
 	pb.AvatarEngine_SessionClient
 	ctx      context.Context
 	frames   chan *pb.ServerFrame
+	start    *pb.SessionSpec
 	startErr error
 	onClose  func()
 	closes   atomic.Int32
@@ -42,6 +44,7 @@ type lifecycleStream struct {
 
 func (s *lifecycleStream) Send(f *pb.ClientFrame) error {
 	if f.GetStart() != nil {
+		s.start = f.GetStart()
 		return s.startErr
 	}
 	if f.GetClose() != nil {
@@ -131,9 +134,61 @@ func checkLifecycleReconnect(t *testing.T, m *Manager, offer string) {
 	}
 }
 
+func TestUnresolvedAvatarRejectedBeforeDispatch(t *testing.T) {
+	for _, id := range []string{"unknown", "bake:missing", "trained:missing"} {
+		t.Run(id, func(t *testing.T) {
+			m, stream := newLifecycleManager(t)
+			m.SetAvatarSource(func() string { return id }, "/assets")
+			_, _, err := m.CreateFromOffer("")
+			if err == nil || !strings.Contains(err.Error(), id) {
+				t.Fatalf("global avatar error = %v, want unresolved %q", err, id)
+			}
+
+			m.SetAvatarSource(func() string { return "default" }, "/assets")
+			var releases atomic.Int32
+			_, _, err = m.CreateFromOfferChannel("", m.NextSessionID(), &ClientBundle{Avatar: id},
+				func() { releases.Add(1) })
+			if err == nil || !strings.Contains(err.Error(), id) {
+				t.Fatalf("channel avatar error = %v, want unresolved %q", err, id)
+			}
+			if stream.ctx != nil || m.ListWorkers()[0].Session != "" || len(m.ListSessions()) != 0 || releases.Load() != 0 {
+				t.Fatal("unresolved avatar opened a stream or took ownership of a slot")
+			}
+		})
+	}
+}
+
+func TestWorkerAvatarSelection(t *testing.T) {
+	offer := lifecycleOffer(t)
+	for _, tc := range []struct{ engine, id, want string }{
+		{"flashhead", "default", "/assets/mynah-default.jpg"},
+		{"musetalk", "default", ""},
+		{"wav2lipls", "default", ""},
+		{"flashhead", "trained:42", "/trained/42.jpg"},
+	} {
+		t.Run(tc.engine+"/"+tc.id, func(t *testing.T) {
+			m, stream := newLifecycleManager(t)
+			m.workers[0].Engine = tc.engine
+			m.SetAvatarSource(func() string { return tc.id }, "/assets")
+			if tc.id == "trained:42" {
+				m.SetAvatarResolver(func(string) string { return "/trained/42.jpg" })
+			}
+			if _, _, err := m.CreateFromOffer(offer); err != nil {
+				t.Fatal(err)
+			}
+			if stream.start.GetAvatarId() != tc.id || stream.start.GetCondImage() != tc.want {
+				t.Fatalf("SessionSpec = %v, want avatar %q and override %q", stream.start, tc.id, tc.want)
+			}
+		})
+	}
+}
+
 func TestWorkerSessionTeardown(t *testing.T) {
 	offer := lifecycleOffer(t)
-	for _, cause := range []string{"immediate EOF", "EOF after ready", "zero FPS", "stalled Close", "concurrent kick, disconnect and EOF"} {
+	for _, cause := range []string{
+		"immediate EOF", "EOF after ready", "engine error before ready", "engine error after ready",
+		"zero FPS", "stalled Close", "concurrent kick, disconnect and EOF",
+	} {
 		t.Run(cause, func(t *testing.T) {
 			m, stream := newLifecycleManager(t)
 			if cause == "immediate EOF" {
@@ -169,6 +224,14 @@ func TestWorkerSessionTeardown(t *testing.T) {
 			case "EOF after ready":
 				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Ready{Ready: &pb.Ready{Fps: 25}}})
 				close(stream.frames)
+			case "engine error before ready", "engine error after ready":
+				if cause == "engine error after ready" {
+					stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Ready{Ready: &pb.Ready{Fps: 25}}})
+				}
+				// Leave the stream open. EngineError alone must release the slot.
+				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Error{
+					Error: &pb.EngineError{Message: "avatar load failed"},
+				}})
 			case "zero FPS":
 				// Leave the stream open. Encoder initialization failure alone
 				// must return the slot.

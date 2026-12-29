@@ -909,8 +909,8 @@ func Main(opts Options) {
 
 // avatarResolver maps an avatar id to the worker-visible cond_image value:
 // catalog first (built-in portrait FILES and "bake:*" DIRECTORIES), then the
-// trained-likeness fallback. "" means "no override, keep the worker's current
-// avatar", which is also what an unknown id gets.
+// trained-likeness fallback. Session start rejects an explicit selection if
+// both lookups return an empty path.
 //
 // It is shared by session start, the bind-time preload and the idle-bake
 // extension, so a gap here shows up in three unrelated places at once: while it
