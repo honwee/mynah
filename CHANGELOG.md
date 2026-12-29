@@ -26,6 +26,7 @@
 - Model installers read Compose paths with `--compose`. Added `init-dev-tls.sh` for local HTTPS and updated both quickstarts (#28).
 - cored discards retrieval and reranking results that arrive after the RAG deadline (#32).
 - Voice cloning preserves the first nonempty clip's filename when forwarding unconverted audio (#36).
+- Avatar training and motion uploads now reject duplicate `video` fields with HTTP 400 and return HTTP 413 as soon as a video exceeds 200 MiB.
 
 ### Tests
 
@@ -54,6 +55,7 @@
 - **Console (#31).** The console hides the channel avatar selector when editing is disabled.
 - **Cloud database (#33).** Initialization and image preparation now use locking and check database state. Incomplete installations can stop with an error even when initialization is immediate.
 - **Admin passwords (#35).** Migration `0012` adds `admins.token_epoch`. Every successful password change increments it, even with JWT revocation off.
+- **Video uploads.** Custom upload clients must submit exactly one `video` field per training or motion request.
 
 #### Opt-in defaults
 

@@ -121,6 +121,10 @@ func (e *Extension) Register(r core.RouteRegistrar, deps core.AdminDeps) {
 // (never spooled to the full system disk, never fully buffered in RAM), then
 // renamed under the asset's id once the INSERT assigns one.
 func (e *Extension) create(db core.DBConn) http.HandlerFunc {
+	return e.createWithLimit(db, maxVideoBytes)
+}
+
+func (e *Extension) createWithLimit(db core.DBConn, maxVideoBytes int64) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
 		mr, err := req.MultipartReader()
 		if err != nil {
@@ -165,6 +169,10 @@ func (e *Extension) create(db core.DBConn) http.HandlerFunc {
 				b, _ := io.ReadAll(io.LimitReader(part, 4096))
 				consent = strings.TrimSpace(string(b))
 			case "video":
+				if gotVideo {
+					fail(w, http.StatusBadRequest, `duplicate "video" field`)
+					return
+				}
 				gotVideo = true
 				if ct := part.Header.Get("Content-Type"); ct != "" &&
 					!strings.HasPrefix(ct, "video/") && !looksVideo(part.FileName()) {
@@ -172,13 +180,16 @@ func (e *Extension) create(db core.DBConn) http.HandlerFunc {
 					fail(w, http.StatusBadRequest, "file must be a video (mp4/mov/webm/mkv)")
 					return
 				}
-				n, err := io.Copy(tmp, io.LimitReader(part, maxVideoBytes+1))
+				videoBytes, err = io.Copy(tmp, io.LimitReader(part, maxVideoBytes+1))
+				if videoBytes > maxVideoBytes {
+					fail(w, http.StatusRequestEntityTooLarge, "video exceeds 200MB")
+					return
+				}
 				if err != nil {
 					part.Close()
 					fail(w, http.StatusInternalServerError, "save video: "+err.Error())
 					return
 				}
-				videoBytes = n
 			}
 			part.Close()
 		}
@@ -197,10 +208,6 @@ func (e *Extension) create(db core.DBConn) http.HandlerFunc {
 		}
 		if !gotVideo || videoBytes == 0 {
 			fail(w, http.StatusBadRequest, `missing "video" file`)
-			return
-		}
-		if videoBytes > maxVideoBytes {
-			fail(w, http.StatusRequestEntityTooLarge, "video exceeds 200MB")
 			return
 		}
 
