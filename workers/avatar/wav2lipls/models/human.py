@@ -144,10 +144,6 @@ def _build(face_size, audio_type):
     return downs, ups, sr_out, audio_shape
 
 
-face_size = int(os.environ.get("WAV2LIPLS_FACE_SIZE", "192"))
-audio_type = 'hubert'
-downs, ups, sr_out, audio_shape = _build(face_size, audio_type)
-
 class conv2d(nn.Module):
     def __init__(self, in_channels, out_channels, kernel_size=3, stride=1, padding=1, residual=False, num_groups=8):
         super(conv2d, self).__init__()
@@ -180,7 +176,7 @@ class conv2d_Transpose(nn.Module):
 
 
 class FaceEncoder(nn.Module):
-    def __init__(self):
+    def __init__(self, downs):
         super(FaceEncoder, self).__init__()
         down = []
         for (in_channel, out_channel, stride) in downs:
@@ -201,7 +197,7 @@ class FaceEncoder(nn.Module):
 
 
 class FaceDecoder(nn.Module):
-    def __init__(self):
+    def __init__(self, downs, ups):
         super(FaceDecoder, self).__init__()
         up = []
         for (in_channel, out_channel, stride, output_padding) in ups:
@@ -278,6 +274,9 @@ class FusionBlocks(nn.Module):
         self.face_norm = nn.LayerNorm(in_channels)  # lN
 
     def forward(self, audio, face):
+        if audio.shape[-2:] != face.shape[-2:]:
+            raise ValueError(f"wav2lipLS fusion requires matching spatial dimensions, got "
+                             f"audio {tuple(audio.shape[-2:])} and face {tuple(face.shape[-2:])}")
         audio = rearrange(audio, 'b c h w-> b h w c')
         audio = self.audio_norm(audio)
         audio = rearrange(audio, 'b h w c->b c h w')
@@ -289,16 +288,20 @@ class FusionBlocks(nn.Module):
 
 
 class Human(nn.Module):
-    def __init__(self, sr=False):
+    def __init__(self, sr=False, face_size=None):
         super(Human, self).__init__()
+        if face_size is None:
+            face_size = int(os.environ.get("WAV2LIPLS_FACE_SIZE", "192"))
+        self.face_size = face_size
+        downs, ups, sr_out, audio_shape = _build(face_size, 'hubert')
         self.conv_in = nn.Sequential(
             nn.Conv2d(6, downs[0][0], 7, 1, 3),
         )
         self.audioBlocks = AudioBlocks(audio_shape[1], audio_shape[0], 512,
                                        3 if face_size % 3 == 0 else 4)  # input_size, in_channels, hidden_size, out_size
         self.fusionBlocks = FusionBlocks(downs[-1][1])
-        self.face_encoder = FaceEncoder()
-        self.face_decoder = FaceDecoder()
+        self.face_encoder = FaceEncoder(downs)
+        self.face_decoder = FaceDecoder(downs, ups)
         self.conv_out_sr = nn.Sequential(
             conv2d_Transpose(in_channels=ups[-1][1] + downs[0][0], out_channels=sr_out, kernel_size=3, stride=2,
                              padding=1,
@@ -337,6 +340,8 @@ if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     SR = False
     model = Human(sr=SR).to(device)
+    face_size = model.face_size
+    audio_shape = audio_list['hubert']
     print(model)
     # timer (N, B, H)
 

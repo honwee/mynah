@@ -79,12 +79,14 @@ docker compose up -d --build
 
 | 档位 | 形象引擎 | 显存 | 能跑的卡 |
 |---|---|---|---|
-| **最省** | wav2lipLS（256）≈ **2 GB** + 语音识别 1.4 GB，EdgeTTS 不占 | ≈ 3.5 GB | 任意 6 GB 显卡（RTX 2060 / 3050 / 4060 级） |
+| **最省** | wav2lipLS ≈ **2 GB** + 语音识别 1.4 GB，EdgeTTS 不占 | ≈ 3.5 GB | 任意 6 GB 显卡（RTX 2060 / 3050 / 4060 级） |
 | 画质 | FlashHead ≈ 6.6 GB *或* MuseTalk 1.5 ≈ 7.7 GB，+ 语音识别 | ≈ 8–9 GB | 12 GB 显卡（RTX 3060 12G / 4070），一路实时会话 |
 | 并发池 | 2 × MuseTalk + 语音识别，或 MuseTalk + FlashHead | ≈ 17–20 GB | 24 GB 显卡（3090 / 4090），2–3 路并发 |
 | **没有显卡** | 远端形象 worker + 云端 LLM/TTS | 0 | 笔记本 / 云主机只跑 `cored` 和控制台 |
 
-wav2lipLS 权重：**256** 版公开，自动下载（[Release 附件](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth)）；更清晰的 **384** 版在社区群发放，或邮件 mynah@au56.com 索取。
+使用 wav2lipLS 时保留 `FACE_SIZE=256`，[安装脚本](deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)会下载公开权重 [wav2lipls-256.pth](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth)。
+worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙的形象，人脸裁剪图可用 192px 或 256px，后者会在内存中缩小。
+**384** 版权重在社区群发放，也可发邮件至 mynah@au56.com 索取。
 
 - **TTS**：默认 EdgeTTS 不占显卡；Qwen3-TTS（经 vLLM-omni）多占约 3 GB，支持音色克隆。
 - **网络 / 镜像**：默认按国内网络配置，模型从 `HF_ENDPOINT=https://hf-mirror.com` 下载，语音识别走 ModelScope。在海外请设 `HF_ENDPOINT=https://huggingface.co`（每个脚本都可单独覆盖）。

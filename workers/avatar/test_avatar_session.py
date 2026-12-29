@@ -1,4 +1,5 @@
-"""CPU-only avatar session regressions. Only NumPy and the stdlib are needed."""
+"""CPU-only avatar regressions. Only the optional checkpoint test needs model dependencies."""
+import hashlib
 import importlib.util
 import os
 import sys
@@ -44,6 +45,97 @@ with patch.dict(sys.modules, stubs), patch.object(sys, "path", sys.path.copy()),
     sys.modules["avatar_common"] = common
     flash = load_worker("server")
     muse = load_worker("musetalk_engine")
+    ls = load_worker("wav2lipls_engine")
+
+
+class Wav2LipLSTest(unittest.TestCase):
+    @staticmethod
+    def state(depth, channels):
+        return {
+            "audioBlocks.fc.0.weight": np.empty((channels, 40, 3)),
+            "audioBlocks.fc.0.bias": np.empty(channels),
+            **{f"face_encoder.down.{i}.0.conv.weight": np.empty(1) for i in range(depth)},
+        }
+
+    def test_checkpoint_sizes(self):
+        for depth, channels, expected in [(6, 9, 192), (6, 16, 256), (7, 9, 384)]:
+            with self.subTest(size=expected):
+                state = self.state(depth, channels)
+                self.assertEqual(ls._checkpoint_config(state)[1], expected)
+                wrapped = {"state_dict": {"module._orig_mod." + k: v for k, v in state.items()}}
+                normalized, size = ls._checkpoint_config(wrapped)
+                self.assertEqual(size, expected)
+                self.assertEqual(normalized.keys(), state.keys())
+
+    def test_incompatible_checkpoints(self):
+        state = self.state(6, 9)
+        with self.assertRaisesRegex(ValueError, "state dict"):
+            ls._checkpoint_config({"state_dict": {0: None}})
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            ls._checkpoint_config({**state, "module.audioBlocks.fc.0.bias": np.empty(9)})
+        for bad in [{}, self.state(5, 9), self.state(7, 16), self.state(6, 12),
+                    {**state, "audioBlocks.fc.0.bias": np.empty(16)},
+                    {**state, "audioBlocks.fc.0.weight": np.empty((9, 40, 1))}]:
+            with self.assertRaisesRegex(ValueError, "audioBlocks.fc.0"):
+                ls._checkpoint_config(bad)
+
+    def test_baked_face_sizes(self):
+        engine = ls.Wav2LipLSEngine.__new__(ls.Wav2LipLSEngine)
+        engine.face_size = 192
+        small = np.zeros((192, 192, 3), np.uint8)
+        large = np.zeros((256, 256, 3), np.uint8)
+        with patch.object(ls, "open", mock_open(), create=True), \
+                patch.object(ls.pickle, "load", return_value=[(), ()]), \
+                patch.object(ls, "_read_imgs") as read, \
+                patch.object(ls.cv2, "resize", return_value=small) as resize:
+            read.side_effect = [[large] * 2, [large] * 2]
+            with self.assertLogs("avatar-worker", level="WARNING"):
+                engine.load_avatar("bake")
+            self.assertEqual(resize.call_count, 2)
+            resize.assert_called_with(large, (192, 192), interpolation=ls.cv2.INTER_AREA)
+            self.assertIs(engine.face_list[0], small)
+            self.assertIs(engine.frame_list[0], large)
+            for faces in ([small, large], [small[:, :100]] * 2, [small[:96, :96]] * 2):
+                read.side_effect = [[large] * 2, faces]
+                with self.assertRaisesRegex(ValueError, "face_imgs"):
+                    engine.load_avatar("bad")
+                self.assertIs(engine.face_list[0], small)
+            for face in (small, large, np.zeros((384, 384, 3), np.uint8)):
+                engine.face_size = face.shape[0]
+                read.side_effect = [[large] * 2, [face] * 2]
+                engine.load_avatar("matching")
+                self.assertIs(engine.face_list[0], face)
+
+    def test_published_checkpoint(self):
+        # Exercise the same strict loader as the worker, without HuBERT or a baked avatar.
+        path = os.environ.get("WAV2LIPLS_TEST_CKPT", "")
+        if not os.path.isfile(path):
+            self.skipTest("set WAV2LIPLS_TEST_CKPT to the published wav2lipls-256.pth")
+        digest = hashlib.sha256()
+        with open(path, "rb") as f:
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                digest.update(block)
+        self.assertEqual(digest.hexdigest(), "dcd016ae8c6d1f47ff3a104ee3220ccce30f1419cb10fed88a1cd981bdf3e6d4")
+        import torch
+        with patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]):
+            from wav2lipls_engine import _load_model
+            with self.assertLogs("avatar-worker", level="WARNING") as logs:
+                model = _load_model(path, requested_size=256)
+        self.assertIn("face_size=192", logs.output[0])
+        self.assertEqual(model.face_size, 192)
+        audio = torch.zeros(1, 10, 1024)
+        face = torch.zeros(1, 6, 192, 192)
+        state = torch.zeros(2, 1, 512)
+        with torch.inference_mode():
+            start = time.perf_counter()
+            out, hn, cn = model(audio, face, state, state)
+            elapsed = time.perf_counter() - start
+        self.assertEqual(out.shape, (1, 3, 192, 192))
+        self.assertEqual(hn.shape, state.shape)
+        self.assertEqual(cn.shape, state.shape)
+        self.assertTrue(all(torch.isfinite(t).all() for t in (out, hn, cn)))
+        print(f"strict load OK (256 -> 192), CPU forward {elapsed:.3f}s, "
+              f"out={tuple(out.shape)}, hn={tuple(hn.shape)}, cn={tuple(cn.shape)}")
 
 
 class Encoder:

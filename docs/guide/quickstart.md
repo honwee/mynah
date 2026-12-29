@@ -57,7 +57,8 @@ The setup wizard detects what is missing and installs it with mirror-aware downl
 python3 ../setup/helper.py          # → http://127.0.0.1:9500, click Install on each component
 ```
 
-Or run the scripts directly, e.g. `bash ../setup/wav2lipls.sh` for the lightest avatar engine.
+For the lightest engine, follow the [wav2lipLS setup and launch instructions](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)
+in place of steps 2 and 3. The default command below starts FlashHead.
 
 ### 3. Start
 
