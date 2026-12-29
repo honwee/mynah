@@ -86,6 +86,7 @@ window.PLMock = (function () {
           system_prompt: "你是「小灵」，Mynah 数字人的售前顾问。\n\n性格：亲切、专业、不啰嗦。\n\n规则：\n1. 优先依据知识库资料回答产品功能、版本与报价问题；\n2. 资料中没有的信息，明确说明需要人工确认，绝不编造数字；\n3. 每次回答控制在三句话以内，便于语音播报；\n4. 访客表达购买意向时，引导其留下联系方式。"
         },
         tts: { base_url: "http://127.0.0.1:8061", voice: "zh_female_qingxin" },
+        avatar: { current: "default" },
         rag: { enabled: true, embed_url: "http://127.0.0.1:11434", embed_model: "bge-m3", embed_dim: 1024, chunk_size: 500, chunk_overlap: 50, top_k: 5, threshold: 0.5, timeout_ms: 2000, rerank_url: "http://127.0.0.1:9403", rerank_model: "BAAI/bge-reranker-v2-m3", rerank_api_key: "", rerank_candidates: 0 },
         system: { listen: ":8020", tls_listen: ":8443", admin_listen: "127.0.0.1:9080", worker_addr: "127.0.0.1:8030", asr_addr: "127.0.0.1:8050", video_codec: "vp8", idle_asset: "assets/idle.mp4", idle_silence: "30", web_dir: "./web", stun_urls: "stun:stun.l.google.com:19302" }
       },
@@ -234,6 +235,7 @@ window.PLMock = (function () {
   var CONFIG_FIELDS = {
     llm: ["provider", "base_url", "model", "api_key", "bot_id", "stream", "system_prompt"],
     tts: ["base_url", "voice"],
+    avatar: ["current"],
     rag: ["enabled", "embed_url", "embed_model", "embed_dim", "chunk_size", "chunk_overlap", "top_k", "threshold", "timeout_ms", "rerank_url", "rerank_model", "rerank_api_key", "rerank_candidates"],
     system: ["listen", "tls_listen", "admin_listen", "worker_addr", "asr_addr", "video_codec", "idle_asset", "idle_silence", "web_dir", "stun_urls"]
   };
@@ -256,6 +258,64 @@ window.PLMock = (function () {
     { id: "zh_male_yangguang", name: "阳光 · 男声（活力）" },
     { id: "en_female_amy", name: "Amy · Female (English)" }
   ];
+
+  var AVATARS = [
+    { id: "default", name: "默认", engine: "", has_idle: true },
+    { id: "f", name: "F", engine: "flashhead", has_idle: true },
+    { id: "nova", name: "Nova", engine: "flashhead", has_idle: true },
+    { id: "luna", name: "Luna", engine: "flashhead", has_idle: true }
+  ];
+  function findAvatar(id) { return AVATARS.find(function (a) { return a.id === id; }); }
+  function channelAvatarEdit() { return tw().channelAvatarEdit === true; }
+  function channelView(ch) {
+    // An empty binding follows the current global appearance, including its engine.
+    var avatar = !ch.audio_only && findAvatar(ch.avatar || state.config.avatar.current);
+    return Object.assign({}, ch, { engine: avatar ? avatar.engine : "" });
+  }
+
+  function channelDisplay(body) {
+    var display = {};
+    ["description", "brand_name", "brand_logo", "bg_image", "theme_color", "avatar_preview"].forEach(function (key) {
+      if (body[key] != null) display[key] = body[key];
+    });
+    if (Array.isArray(body.suggested_questions)) {
+      display.suggested_questions = body.suggested_questions.map(function (q) { return q.trim(); }).filter(Boolean).slice(0, 8);
+    }
+    return display;
+  }
+  function patchChannel(ch, body) {
+    var patch = channelDisplay(body);
+    patch.updated_at = now();
+    ["name", "enabled", "domains", "cidrs", "max_concurrent"].forEach(function (key) {
+      if (body[key] != null) patch[key] = body[key];
+    });
+    if (patch.theme_color && !/^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(patch.theme_color)) {
+      return err(400, "theme_color must be empty or a hex color like #4361ee");
+    }
+    if (patch.max_concurrent != null && (!Number.isInteger(patch.max_concurrent) || patch.max_concurrent < 1)) {
+      return err(400, "max_concurrent must be >= 1");
+    }
+    if (channelAvatarEdit() && body.avatar != null) {
+      if (typeof body.avatar !== "string") return err(400, "avatar must be a string");
+      var id = body.avatar.trim();
+      if (!ch.audio_only && id !== (ch.avatar || "").trim()) {
+        if (id && !findAvatar(id)) return err(400, "cannot resolve avatar " + JSON.stringify(id));
+        patch.avatar = id;
+      }
+    }
+    if (body.voice != null && typeof body.voice !== "string") return err(400, "voice must be a string");
+    if (body.voice && body.voice !== ch.voice) patch.voice = body.voice;
+    if (patch.avatar != null || patch.voice != null) patch.version = ch.version + 1;
+    if (body.access_mode != null) {
+      patch.access_mode = body.access_mode;
+      if (patch.access_mode === "public") patch.access_token = "";
+      else if (patch.access_mode === "token") {
+        if (ch.access_mode !== "token" || !ch.access_token) patch.access_token = nextChannelToken();
+      } else return err(400, "access_mode must be public or token");
+    }
+    Object.assign(ch, patch);
+    return ok({ updated: true });
+  }
 
   /* ---------- 二期增补：文档分块预览（PRD §8） ---------- */
   var FILLERS = [
@@ -304,7 +364,9 @@ window.PLMock = (function () {
 
     // ---- features ----
     if (method === "GET" && path === "/features") {
-      return ok({ features: { rerank: true, training: true, motion: true } });
+      var features = { rerank: true, training: true, motion: true };
+      if (channelAvatarEdit()) features.channel_avatar_edit = true;
+      return ok({ features: features });
     }
 
     // ---- config ----
@@ -431,13 +493,23 @@ window.PLMock = (function () {
       }
     }
 
+    if (path === "/avatars" && method === "GET") return ok(AVATARS.map(function (a) { return Object.assign({}, a); }));
+    if (path === "/avatars/preload" && method === "POST") {
+      var avatar = findAvatar(body && body.avatar);
+      if (!avatar) return err(400, "unknown avatar");
+      return ok({ avatar: avatar.id, engine: avatar.engine, ready: 1, total: 1 });
+    }
+
     // ---- channels (发布管理) ----
-    if (path === "/channels" && method === "GET") return ok((state.channels || []).map(function (c) { return Object.assign({}, c); }));
+    if (path === "/channels" && method === "GET") return ok((state.channels || []).map(channelView));
     if (path === "/channels" && method === "POST") {
       state.channels = state.channels || [];
       var nc = {
         id: (state.chSeq = (state.chSeq || 0) + 1), slug: (body && body.slug) || "demo",
         name: (body && body.name) || "Demo", version: 1, enabled: true,
+        audio_only: !!(body && body.audio_only),
+        avatar: body && body.audio_only ? "" : ((body && body.avatar) || "").trim() || state.config.avatar.current,
+        voice: (body && body.voice) || state.config.tts.voice,
         access_mode: (body && body.access_mode) || "public",
         access_token: (body && body.access_mode) === "token" ? nextChannelToken() : "",
         domains: (body && body.domains) || [], cidrs: (body && body.cidrs) || [],
@@ -445,30 +517,27 @@ window.PLMock = (function () {
         created_at: new Date().toISOString(), updated_at: new Date().toISOString()
       };
       if ((state.channels || []).some(function (x) { return x.slug === nc.slug; })) return err(409, "duplicate slug");
+      Object.assign(nc, channelDisplay(body || {}));
       state.channels.push(nc);
-      return ok(nc);
+      return ok(channelView(nc));
     }
     if ((m = path.match(/^\/channels\/(\d+)$/))) {
       var ch = (state.channels || []).find(function (x) { return x.id === +m[1]; });
       if (!ch) return err(404, "channel not found");
-      if (method === "GET") return ok({ channel: ch, snapshot: { system_prompt: "(demo)", voice: "vivian", rag_enabled: false, greeting: "" } });
-      if (method === "PATCH") {
-        var patch = Object.assign({}, body);
-        delete patch.access_token;
-        delete patch.share_url;
-        if (patch.access_mode == null) delete patch.access_mode;
-        else if (patch.access_mode === "public") patch.access_token = "";
-        else if (patch.access_mode === "token") {
-          if (ch.access_mode !== "token" || !ch.access_token) patch.access_token = nextChannelToken();
-        } else return err(400, "access_mode must be public or token");
-        Object.assign(ch, patch);
-        return ok({ updated: true });
-      }
+      if (method === "GET") return ok({ channel: channelView(ch), snapshot: {
+        system_prompt: "(demo)", voice: ch.voice, rag_enabled: false, greeting: "", avatar: ch.avatar, audio_only: ch.audio_only
+      } });
+      if (method === "PATCH") return patchChannel(ch, body || {});
       if (method === "DELETE") { state.channels = state.channels.filter(function (x) { return x.id !== ch.id; }); return ok({ deleted: true }); }
     }
     if ((m = path.match(/^\/channels\/(\d+)\/republish$/)) && method === "POST") {
       var rc = (state.channels || []).find(function (x) { return x.id === +m[1]; });
       if (!rc) return err(404, "channel not found");
+      if (body && body.avatar != null && !rc.audio_only) {
+        if (typeof body.avatar !== "string") return err(400, "avatar must be a string");
+        rc.avatar = body.avatar.trim();
+      }
+      rc.voice = state.config.tts.voice;
       rc.version += 1; return ok({ republished: true, version: rc.version });
     }
     if ((m = path.match(/^\/channels\/(\d+)\/rotate-token$/)) && method === "POST") {

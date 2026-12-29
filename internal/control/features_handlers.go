@@ -19,5 +19,9 @@ func (s *Server) handleFeatures(w http.ResponseWriter, r *http.Request) {
 	for _, f := range core.Features {
 		features[f] = gate.Enabled(f)
 	}
+	// This is a runtime opt-in, independent of the build's default-on gate.
+	if s.deps.AllowChannelAvatarEdit {
+		features["channel_avatar_edit"] = true
+	}
 	ok(w, map[string]any{"features": features, "engine": s.deps.EngineDetail})
 }

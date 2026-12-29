@@ -98,6 +98,64 @@ func TestPoolFeasiblePassesWhenBothConditionsHold(t *testing.T) {
 	}
 }
 
+func TestQuotaOverrideAvatarForDemand(t *testing.T) {
+	stored := "bake:leiya_mt"
+	previous := avatarcatalog.BakedAvatars()
+	avatarcatalog.SetBaked([]avatarcatalog.Baked{{ID: stored, Engine: "musetalk"}})
+	t.Cleanup(func() { avatarcatalog.SetBaked(previous) })
+	mgr, err := config.NewManager(t.Context(), nil, map[string]json.RawMessage{
+		"avatar": json.RawMessage(`{"current":"f"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{deps: Deps{Config: mgr}}
+	workers := map[string]int{"musetalk": 2, "flashhead": 1}
+
+	// Two slots fit the stored bake. Moving them to a portrait (including
+	// via the global fallback) exceeds FlashHead capacity despite spare workers.
+	for _, tc := range []struct {
+		name       string
+		id         int64
+		stored     *string
+		proposed   string
+		allowEdit  bool
+		wantAvatar string
+		wantLoad   bool
+	}{
+		{"enabled move", 1, &stored, "nova", true, "nova", false},
+		{"enabled clear", 1, &stored, "", true, "", false},
+		{"enabled legacy move", 1, &stored, "nova", false, stored, false},
+		{"enabled legacy omitted", 1, &stored, "", false, stored, false},
+		{"re-enable clear", 1, nil, "", true, "", false},
+		{"re-enable unchanged", 1, nil, stored, true, stored, false},
+		{"re-enable legacy omitted", 1, nil, "", false, "", true},
+		{"disabled legacy republish", 1, nil, "nova", false, "nova", false},
+		{"create legacy empty", 0, nil, "", false, "", false},
+		{"create", 0, nil, stored, true, stored, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			o := quotaOverride{ID: tc.id, MaxConcurrent: 2, Avatar: tc.proposed}
+			avatar, load := o.avatarForDemand(tc.stored, tc.allowEdit)
+			if avatar != tc.wantAvatar || load != tc.wantLoad {
+				t.Fatalf("avatarForDemand = (%q, %t), want (%q, %t)", avatar, load, tc.wantAvatar, tc.wantLoad)
+			}
+			if load {
+				avatar = stored
+			}
+			demand := []channelDemand{{slug: "demo", want: o.MaxConcurrent, engine: s.engineForChannel(avatar)}}
+			msg := poolFeasible(workers, demand)
+			if avatar == stored {
+				if msg != "" {
+					t.Errorf("stored MuseTalk allocation rejected: %s", msg)
+				}
+			} else if !strings.Contains(strings.ToLower(msg), "flashhead") {
+				t.Errorf("expected a FlashHead quota conflict, got %q", msg)
+			}
+		})
+	}
+}
+
 // A worker whose health banner cannot be parsed lands under "". It must add to
 // the total (it can serve unbound channels) but never satisfy a bound one —
 // otherwise an unrecognized banner would silently license engine-bound

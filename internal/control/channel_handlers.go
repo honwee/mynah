@@ -337,30 +337,46 @@ func (s *Server) handleChannelPublish(w http.ResponseWriter, r *http.Request) {
 	ok(w, c)
 }
 
+// Keep the legacy request shape when the switch is off. In particular, an
+// arbitrary JSON value for the previously unknown "avatar" must still be ignored.
+type channelPatchFields = struct {
+	Name          *string   `json:"name"`
+	Enabled       *bool     `json:"enabled"`
+	AccessMode    *string   `json:"access_mode"`
+	Domains       *[]string `json:"domains"`
+	CIDRs         *[]string `json:"cidrs"`
+	MaxConcurrent *int      `json:"max_concurrent"`
+	// Voice targets the frozen local or Qwen voice.
+	Voice *string `json:"voice"`
+	// Display/branding — hot-editable (not part of the frozen snapshot).
+	Description        *string   `json:"description"`
+	SuggestedQuestions *[]string `json:"suggested_questions"`
+	BrandName          *string   `json:"brand_name"`
+	BrandLogo          *string   `json:"brand_logo"`
+	BgImage            *string   `json:"bg_image"`
+	ThemeColor         *string   `json:"theme_color"`
+	AvatarPreview      *string   `json:"avatar_preview"`
+}
+
+type channelPatch struct {
+	channelPatchFields
+	Avatar *string `json:"avatar"`
+}
+
+func (s *Server) decodeChannelPatch(w http.ResponseWriter, r *http.Request, req *channelPatch) bool {
+	if s.deps.AllowChannelAvatarEdit {
+		return decode(w, r, req)
+	}
+	return decode(w, r, &req.channelPatchFields)
+}
+
 func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 	id, bad := pathID(w, r)
 	if bad {
 		return
 	}
-	var req struct {
-		Name          *string   `json:"name"`
-		Enabled       *bool     `json:"enabled"`
-		AccessMode    *string   `json:"access_mode"`
-		Domains       *[]string `json:"domains"`
-		CIDRs         *[]string `json:"cidrs"`
-		MaxConcurrent *int      `json:"max_concurrent"`
-		// Voice re-freezes just the snapshot's TTS voice in place (version +1).
-		Voice *string `json:"voice"`
-		// Display/branding — hot-editable (not part of the frozen snapshot).
-		Description        *string   `json:"description"`
-		SuggestedQuestions *[]string `json:"suggested_questions"`
-		BrandName          *string   `json:"brand_name"`
-		BrandLogo          *string   `json:"brand_logo"`
-		BgImage            *string   `json:"bg_image"`
-		ThemeColor         *string   `json:"theme_color"`
-		AvatarPreview      *string   `json:"avatar_preview"`
-	}
-	if !decode(w, r, &req) {
+	var req channelPatch
+	if !s.decodeChannelPatch(w, r, &req) {
 		return
 	}
 	if req.AccessMode != nil && *req.AccessMode != "public" && *req.AccessMode != "token" {
@@ -383,10 +399,26 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "max_concurrent must be >= 1")
 		return
 	}
-	// Quota check when the resulting state holds an allocation: raising
-	// max_concurrent, or re-enabling a channel (its quota was released while
-	// disabled and must fit again).
-	if req.MaxConcurrent != nil || (req.Enabled != nil && *req.Enabled) {
+	var cur *channelEditState
+	var next channelEditState
+	checkAllocation := req.MaxConcurrent != nil || (req.Enabled != nil && *req.Enabled)
+	editSnapshot := req.Avatar != nil || (req.Voice != nil && *req.Voice != "")
+	if s.deps.AllowChannelAvatarEdit && (editSnapshot || checkAllocation) {
+		cur = s.readChannelEdit(w, r, id)
+		if cur == nil {
+			return
+		}
+		var err error
+		next, err = s.proposeChannelPatch(*cur, req)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if !s.checkChannelEditQuota(w, r, id, *cur, next) {
+			return
+		}
+	} else if checkAllocation {
+		// Legacy quota check on increases and re-enables only.
 		var curEnabled, audioOnly bool
 		var curMaxC int
 		err := s.deps.DB.Pool.QueryRow(r.Context(),
@@ -422,7 +454,7 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 	if req.AccessMode != nil && *req.AccessMode == "token" {
 		candidate = randToken()
 	}
-	tag, err := s.deps.DB.Pool.Exec(r.Context(), `
+	query := `
 		UPDATE channels SET
 			name                = COALESCE($2, name),
 			enabled             = COALESCE($3, enabled),
@@ -442,60 +474,62 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 			bg_image            = COALESCE($12, bg_image),
 			theme_color         = COALESCE($13, theme_color),
 			avatar_preview      = COALESCE($14, avatar_preview),
-			updated_at          = now()
-		WHERE id = $1`,
-		id, req.Name, req.Enabled, req.AccessMode,
+			updated_at          = now()`
+	args := []any{id, req.Name, req.Enabled, req.AccessMode,
 		jsonbArg(req.Domains), jsonbArg(req.CIDRs), req.MaxConcurrent,
 		req.Description, jsonbSuggestions(req.SuggestedQuestions),
-		req.BrandName, req.BrandLogo, req.BgImage, req.ThemeColor, req.AvatarPreview, candidate)
+		req.BrandName, req.BrandLogo, req.BgImage, req.ThemeColor, req.AvatarPreview, candidate}
+	if cur != nil {
+		args = append(args, cur.version, cur.enabled, cur.maxConcurrent)
+	}
+	snapshotChanged := cur != nil && next.version != cur.version
+	if snapshotChanged {
+		// The frozen fields and metadata (including token issuance) commit in
+		// a single statement, regardless of how many fields changed.
+		fields := map[string]string{}
+		if next.snap.Avatar != cur.snap.Avatar {
+			fields["avatar"] = next.snap.Avatar
+		}
+		query += `, version = version + 1, config = config || $19::jsonb`
+		args = append(args, fields)
+		if group, voice := cur.voicePatch(next); group != "" {
+			query += ` || jsonb_build_object($20::text,
+				COALESCE(NULLIF(config -> $20::text, 'null'::jsonb), '{}'::jsonb) || $21::jsonb)`
+			args = append(args, group, voice)
+		}
+	}
+	query += ` WHERE id = $1`
+	if cur != nil {
+		query += ` AND version = $16 AND enabled = $17 AND max_concurrent = $18`
+	}
+	tag, err := s.deps.DB.Pool.Exec(r.Context(), query, args...)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if tag.RowsAffected() == 0 {
-		fail(w, http.StatusNotFound, "channel not found")
+		if cur != nil {
+			fail(w, http.StatusConflict, "channel changed, reload and retry")
+		} else {
+			fail(w, http.StatusNotFound, "channel not found")
+		}
 		return
 	}
-	// Disabling a channel drops its cached bundle (Resolve already filters on
-	// enabled, so access stops immediately regardless).
-	if req.Enabled != nil && !*req.Enabled {
+	if snapshotChanged || (req.Enabled != nil && !*req.Enabled) {
 		s.deps.Channels.Invalidate(id)
 	}
-	// Voice is the one snapshot field editable here: patch it in place (leaving
-	// the frozen persona/RAG untouched) and bump version so new sessions pick it
-	// up. Use "重新发布" to re-freeze the rest of the live config. On a qwen-brain
-	// snapshot the patch targets the cloud voice — the local TTS voice is inert
-	// in that mode.
-	if req.Voice != nil && *req.Voice != "" {
+	// Without avatar editing, preserve the original best-effort second write.
+	if !s.deps.AllowChannelAvatarEdit && req.Voice != nil && *req.Voice != "" {
 		var raw []byte
 		if err := s.deps.DB.Pool.QueryRow(r.Context(),
 			`SELECT config FROM channels WHERE id = $1`, id).Scan(&raw); err == nil {
 			var snap channel.Snapshot
-			if json.Unmarshal(raw, &snap) == nil {
-				changed := false
-				if snap.Brain.Mode == "qwen" {
-					if snap.Brain.Voice != *req.Voice {
-						snap.Brain.Voice = *req.Voice
-						changed = true
-					}
-				} else {
-					// The seed rides with the voice (looked up from the live voice_seeds
-					// map), so a voice patch also repairs snapshots frozen with a stale
-					// or missing seed — hence "no-op" requires voice AND seed to match.
-					seed := s.deps.Config.Current().TTS.SeedFor(*req.Voice)
-					if snap.TTS.Voice != *req.Voice || snap.TTS.Seed != seed {
-						snap.TTS.Voice = *req.Voice
-						snap.TTS.Seed = seed
-						changed = true
-					}
-				}
-				if changed {
-					if cfgJSON, mErr := json.Marshal(snap); mErr == nil {
-						if _, uErr := s.deps.DB.Pool.Exec(r.Context(),
-							`UPDATE channels SET config = $2::jsonb, version = version + 1, updated_at = now() WHERE id = $1`,
-							id, cfgJSON); uErr == nil {
-							s.deps.Channels.Invalidate(id)
-						}
+			if json.Unmarshal(raw, &snap) == nil && s.patchChannelVoice(&snap, *req.Voice) {
+				if cfgJSON, mErr := json.Marshal(snap); mErr == nil {
+					if _, uErr := s.deps.DB.Pool.Exec(r.Context(),
+						`UPDATE channels SET config = $2::jsonb, version = version + 1, updated_at = now() WHERE id = $1`,
+						id, cfgJSON); uErr == nil {
+						s.deps.Channels.Invalidate(id)
 					}
 				}
 			}
@@ -521,22 +555,11 @@ func (s *Server) handleChannelRepublish(w http.ResponseWriter, r *http.Request) 
 		fail(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
 		return
 	}
-	var oldRaw []byte
-	if err := s.deps.DB.Pool.QueryRow(r.Context(),
-		`SELECT config FROM channels WHERE id = $1`, id).Scan(&oldRaw); err != nil {
-		if err == pgx.ErrNoRows {
-			fail(w, http.StatusNotFound, "channel not found")
-			return
-		}
-		logErr("channel republish read", err)
-		fail(w, http.StatusInternalServerError, "query failed")
+	cur := s.readChannelEdit(w, r, id)
+	if cur == nil {
 		return
 	}
-	var old channel.Snapshot
-	if err := json.Unmarshal(oldRaw, &old); err != nil {
-		fail(w, http.StatusInternalServerError, "invalid channel snapshot")
-		return
-	}
+	old := cur.snap
 	greeting := old.Greeting
 	if req.Greeting != nil {
 		greeting = *req.Greeting
@@ -548,14 +571,14 @@ func (s *Server) handleChannelRepublish(w http.ResponseWriter, r *http.Request) 
 	} else if req.Avatar != nil {
 		avatar = strings.TrimSpace(*req.Avatar)
 	}
-	// Re-check the quota when the avatar moves. Republish is the one path that can
-	// change a channel's ENGINE without changing its concurrency, and under a
-	// mixed pool the engine is half the budget: rebinding a 2-concurrency channel
-	// from a musetalk bake to a portrait moves its demand onto the single
-	// flashhead worker, which publish/edit would have refused with a 409. Same
-	// fail-open contract as those two — the quota protects against
-	// over-promising, it is not access control.
-	if !old.AudioOnly && avatar != strings.TrimSpace(old.Avatar) {
+	if s.deps.AllowChannelAvatarEdit {
+		next := *cur
+		next.snap.Avatar = avatar
+		if !s.checkChannelEditQuota(w, r, id, *cur, next) {
+			return
+		}
+	} else if !old.AudioOnly && avatar != strings.TrimSpace(old.Avatar) {
+		// Legacy republish checks every avatar change against stored demand.
 		var maxC int
 		if err := s.deps.DB.Pool.QueryRow(r.Context(),
 			`SELECT max_concurrent FROM channels WHERE id = $1`, id).Scan(&maxC); err == nil {
@@ -571,10 +594,19 @@ func (s *Server) handleChannelRepublish(w http.ResponseWriter, r *http.Request) 
 		Greeting: greeting, Brain: cfg.Brain, Avatar: avatar, AudioOnly: old.AudioOnly}
 	cfgJSON, _ := json.Marshal(snap)
 
+	query := `UPDATE channels SET config = $2::jsonb, version = version + 1, updated_at = now()
+		WHERE id = $1`
+	args := []any{id, cfgJSON}
+	if s.deps.AllowChannelAvatarEdit {
+		query += ` AND version = $3 AND enabled = $4 AND max_concurrent = $5`
+		args = append(args, cur.version, cur.enabled, cur.maxConcurrent)
+	}
 	var version int
-	if err := s.deps.DB.Pool.QueryRow(r.Context(), `
-		UPDATE channels SET config = $2::jsonb, version = version + 1, updated_at = now()
-		WHERE id = $1 RETURNING version`, id, cfgJSON).Scan(&version); err != nil {
+	if err := s.deps.DB.Pool.QueryRow(r.Context(), query+" RETURNING version", args...).Scan(&version); err != nil {
+		if err == pgx.ErrNoRows && s.deps.AllowChannelAvatarEdit {
+			fail(w, http.StatusConflict, "channel changed, reload and retry")
+			return
+		}
 		logErr("channel republish", err)
 		fail(w, http.StatusInternalServerError, "update failed")
 		return

@@ -17,7 +17,11 @@
 | GET | /auth/me | 当前管理员信息 |
 | POST | /auth/password | 修改密码 |
 | GET | /health | 各依赖服务并行探活 |
-| GET | /features | 版本与能力开关(社区版/企业版) |
+| GET | /features | 当前服务的能力开关与引擎信息 |
+| GET | /channels | 频道列表，含冻结的形象、实际引擎和版本号 |
+| GET | /channels/quota | 各引擎的 worker 数及在线频道配额 |
+| PATCH | /channels/{id} | 编辑频道设置、音色及可选的形象绑定 |
+| POST | /channels/{id}/republish | 用当前配置重新发布频道 |
 | GET | /config | 全部配置(合并视图) |
 | GET | /config/{group} | 单组配置(llm/tts/rag/system) |
 | PUT | /config/{group} | 改配置(部分字段即可) |
@@ -70,10 +74,38 @@ curl $BASE/health -H "Authorization: Bearer $TOKEN"
 
 ```bash
 curl $BASE/features -H "Authorization: Bearer $TOKEN"
-# -> {"code":0,"data":{"edition":"oss","features":{"rerank":false,"multi_tenant":false,"training":false,"scheduling":false}}}
+# -> {"code":0,"data":{"engine":"","features":{"rerank":true,"training":true,"motion":true}}}
 ```
 
-前端按此显示/隐藏企业版能力入口。社区版(edition=oss)所有高级特性为 false;企业版构建按授权返回 true。
+前端按 `data.features` 显示相应入口。频道形象编辑由独立的启动开关控制。
+
+## 频道形象与并发配额
+
+`cored --allow-channel-avatar-edit` 允许管理员通过 `PATCH /channels/{id}` 单独修改已发布频道的形象。开关默认关闭，此时 PATCH 仍忽略 `avatar`，配额检查沿用原有逻辑。控制台仅在 `GET /features` 返回 `data.features.channel_avatar_edit: true` 时开放编辑。字段缺失也表示关闭。
+
+开启后，`avatar` 接受形象 ID，服务端先去掉首尾空白。
+
+| PATCH 请求 | 对形象绑定的影响 |
+|---|---|
+| 省略 `avatar` 或传 `null` | 保留原绑定 |
+| 与原 ID 相同 | 保留原绑定，不因形象增加版本号 |
+| 新的非空 ID，如 `"nova"` | 解析成功后替换绑定，无法解析返回 HTTP 400 |
+| `""` 或纯空白字符串 | 解除绑定，新会话跟随当时的全局 `avatar.current` |
+| 纯音频频道（`audio_only: true`） | 忽略形象选择，继续免占用数字人 worker |
+
+`avatar_preview` 只修改访客页预览图。新建频道时，空形象仍会冻结发布当时的全局选择。`POST /channels/{id}/republish` 会重新冻结当前的 LLM、TTS、RAG 和对话大脑配置。
+
+```bash
+curl -X PATCH "$BASE/channels/1" -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" -d '{"avatar":"nova","max_concurrent":1}'
+# -> {"code":0,"data":{"updated":true}}
+```
+
+开启后，形象、音色和频道元数据一次提交，失败时全部保持原值。形象和 `voice` 同时变更只增加一次 `version`，新会话使用新快照，进行中的会话继续使用原快照。未修改的配置、人设、开场白、品牌和已有令牌保持不变。显式提交本地音色时会同步该音色保存的种子，Qwen 频道只更新云端音色。
+
+PATCH 和重新发布都按保存后的引擎与 `max_concurrent` 核算配额。启用频道、提高并发或切换引擎时，同时检查引擎容量和池总容量。切换引擎时，即使并发不变或调低也要检查。例如，2 路 MuseTalk 频道改用仅有 1 个 worker 的 FlashHead 时会返回 HTTP 409。解除绑定按当前全局形象计算。
+
+同一引擎上维持或降低并发仍可保存。下线频道不占配额，重新上线时按本次提交后的绑定检查。池容量未知或配额查询失败时沿用原有放行策略。如果保存期间同一频道的版本、启用状态或并发上限已变更，服务端也会返回 HTTP 409，请重新读取频道后再提交。
 
 ## config(三层合并:默认值 < 启动 flag < 数据库)
 
