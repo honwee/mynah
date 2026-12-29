@@ -28,12 +28,21 @@ cp .env.prod.example .env.prod  # 生产
 | `AVATAR_GPU`、`FLASHHEAD_GPU`、`CORED_GPUS` | 各服务的 CDI 显卡序号。`CORED_GPUS=all` 让引擎池看到所有卡。 |
 | `CORED_HTTP_PORT`、`CORED_TLS_PORT`、`ADMIN_TLS_PORT` | 访客 HTTP、访客 HTTPS、管理 HTTPS。生产默认 8020 / 8443 / 9443。 |
 | `AVATAR_ADDR`、`ASR_ADDR`、`TURN_ADDR` | cored 要连的 gRPC worker。指到远程主机就能拆分部署。 |
+| `MYNAH_WORKER_BIND` | 可选的 worker 监听 IP。只填 IPv4 或 IPv6 地址（如 `::1`），不加方括号或端口。未设置或留空时沿用默认值。 |
 | `TTS_URL`、`VOICE` | OpenAI 兼容 TTS 地址和默认音色。EdgeTTS 的音色形如 `zh-CN-XiaoxiaoNeural`。 |
 | `LLM_URL`、`LLM_MODEL`、`LLM_KEY` | 对话模型。ollama 留空 key。 |
 | `CORED_TLS_CERT`、`CORED_TLS_KEY` | `tls/` 下的证书文件（只读挂载）。 |
 | `PL_DB_DSN` | 数据库在 compose 外时的 Postgres DSN。 |
 
-这些值之后都能在控制台「配置中心」改，热生效；数据库层覆盖启动参数，启动参数覆盖内置默认。
+控制台「配置中心」支持的配置项可热更新。数据库层覆盖启动参数，启动参数覆盖内置默认。
+
+### 限制对 worker 的访问
+
+两套 Compose 都使用宿主机网络。单机部署时，在 `.env` 或 `.env.prod` 中设置 `MYNAH_WORKER_BIND=127.0.0.1`，让 worker 只监听本机回环地址。修改后需重新创建 cored 和相关 worker 容器。cored 会把该设置传给引擎池中新建的数字人 worker。
+
+默认情况下，FlashHead、MuseTalk、wav2lipLS、ASR 和轮次检测的 gRPC 服务监听 `[::]`，EdgeTTS 的 HTTP 服务监听 `0.0.0.0`。ASR 的辅助 HTTP 接口和 `avatartrain` 仍默认监听回环地址。
+
+跨主机部署时，填写 worker 所在主机的内网 IP，并用防火墙限制访问。该设置不会更改 cored 的连接地址（包括生产环境的 `WORKER_POOL`），请确认 cored 仍能连到各个 worker。是否强制绑定回环地址、是否启用双向 TLS（mTLS）仍待决定。
 
 ## 生产启动
 
@@ -92,6 +101,7 @@ docker compose --env-file .env.prod -f docker-compose.full.yml up -d --build --f
 | 8443 | 访客页与 WebRTC 信令 | 开，访客就连这里 |
 | 9443 | 控制台与管理 API | 只对管理员；放 VPN 或 IP 白名单后面 |
 | 8020 | 访客 HTTP（无 TLS） | 不开，本机用 |
+| 8091 | EdgeTTS HTTP | 不开 |
 | 94xx | gRPC worker | 不开 |
 
 WebRTC 媒体本身是 UDP；默认用公共 STUN 和主机候选。严格 NAT 后面需要 TURN，通过 `--stun` 参数或 配置中心 → system 设置。

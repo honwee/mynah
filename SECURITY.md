@@ -15,7 +15,7 @@ reproduction and the deployment shape (compose / bare-process, which engines).
 
 ## Deployment model & what to know before exposing anything
 
-Mynah has **two HTTP surfaces** with different trust levels:
+cored has **two HTTP surfaces** with different trust levels:
 
 | Surface | Default bind | Auth | Notes |
 |---|---|---|---|
@@ -24,6 +24,13 @@ Mynah has **two HTTP surfaces** with different trust levels:
 
 Hardening notes:
 
+- **Keep worker ports private.** Compose uses host networking. The inference
+  gRPC workers (`[::]`) and EdgeTTS HTTP (`0.0.0.0`) listen on all interfaces
+  by default and do not authenticate callers. On a single host, set
+  `MYNAH_WORKER_BIND=127.0.0.1` to limit access to loopback. For a split
+  deployment, choose a private IP that cored can reach and restrict access
+  with a firewall. Leaving the variable unset or empty preserves the defaults.
+  Mandatory loopback binding and mutual TLS (mTLS) remain open decisions.
 - **Initial admin password is printed to the process log** on first start and
   the account is flagged must-change (the console forces a password change on
   first login). Treat early logs as sensitive; rotate the password immediately.

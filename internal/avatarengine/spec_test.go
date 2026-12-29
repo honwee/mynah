@@ -2,6 +2,7 @@ package avatarengine
 
 import (
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -96,6 +97,29 @@ func TestBuildWorkerSpecCarriesPortAndPaths(t *testing.T) {
 	for _, want := range []string{"/m:/m:ro", "/r:/r:ro", "/a:/a:ro"} {
 		if !strings.Contains(bindJoined, want) {
 			t.Errorf("binds missing identical-path mount %q: %v", want, spec.Binds)
+		}
+	}
+}
+
+func TestBuildWorkerSpecOptionalBind(t *testing.T) {
+	for _, e := range All() {
+		want, err := e.BuildWorkerSpec(Material{}, 9418)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range want.Env {
+			if strings.HasPrefix(entry, "MYNAH_WORKER_BIND=") {
+				t.Fatalf("%s overrides the default bind address: %s", e.Name, entry)
+			}
+		}
+
+		got, err := e.BuildWorkerSpec(Material{WorkerBind: "127.0.0.1"}, 9418)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want.Env = append(want.Env, "MYNAH_WORKER_BIND=127.0.0.1")
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s worker spec = %+v, want %+v", e.Name, got, want)
 		}
 	}
 }

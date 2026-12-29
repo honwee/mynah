@@ -30,13 +30,14 @@ log = logging.getLogger("avatar-worker")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GEN = os.environ.get("PERSONALIVE_GEN", os.path.join(HERE, "..", "..", "gen", "python"))
-for p in (HERE, GEN):
+for p in (HERE, GEN, os.path.dirname(HERE)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 from avatarengine.v1 import avatarengine_pb2_grpc as pbg   # noqa: E402
 from avatar_common import AvatarSessionServicer            # noqa: E402
 from wav2lipls_engine import Wav2LipLSEngine               # noqa: E402
+import worker_bind                                         # noqa: E402
 
 LTPRO = ""  # no private path baked in; assets come from env/flags (see deploy/setup/wav2lipls.sh)
 # Per-size fallbacks when neither --ckpt nor WAV2LIPLS_CKPT is set.
@@ -66,6 +67,7 @@ def main():
     ap.add_argument("--h264-codec", default=os.environ.get("PERSONALIVE_H264", "libx264"))
     ap.add_argument("--preroll", type=int, default=int(os.environ.get("PERSONALIVE_PREROLL", "3")))
     args = ap.parse_args()
+    host = worker_bind.bind_host()
 
     ckpt = args.ckpt or CKPT.get(args.face_size)
     if not ckpt or not os.path.exists(ckpt):
@@ -95,9 +97,7 @@ def main():
         AvatarSessionServicer(engine, dims, idle_frames=None, preroll=args.preroll,
                               h264_codec=args.h264_codec,
                               health_detail=f"wav2lipLS avatar engine (face_size={engine.face_size})"), server)
-    server.add_insecure_port(f"[::]:{args.port}")
-    server.start()
-    log.info("AvatarEngine (wav2lipLS) gRPC worker READY on :%d", args.port)
+    worker_bind.start_grpc(server, host, args.port, log, "AvatarEngine (wav2lipLS) gRPC worker")
     server.wait_for_termination()
 
 

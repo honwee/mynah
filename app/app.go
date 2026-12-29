@@ -819,6 +819,7 @@ func Main(opts Options) {
 			}
 		}
 
+		workerBind := os.Getenv("MYNAH_WORKER_BIND")
 		ctrl := control.New(control.Deps{
 			Auth:          authProvider,
 			DB:            db,
@@ -835,11 +836,13 @@ func Main(opts Options) {
 					ModelsDir: *mtModelsDir, RepoDir: *mtRepoDir, AvatarDir: *mtAvatarDir,
 					GPU: *poolGPU, WorkersDir: *poolWorkersDir, GenDir: *poolGenDir,
 					CacheVolume: *poolCacheVolume,
+					WorkerBind:  workerBind,
 				},
 				"flashhead": {
 					RepoDir: *fhRepoDir, AvatarImage: *fhAvatarImage,
 					GPU: *poolGPU, WorkersDir: *poolWorkersDir, GenDir: *poolGenDir,
 					CacheVolume: *poolCacheVolume,
+					WorkerBind:  workerBind,
 				},
 			},
 			VisitorListen:       *listen,

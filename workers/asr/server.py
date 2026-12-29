@@ -20,7 +20,9 @@ import queue
 
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "gen", "python"))
+import worker_bind
 from asr.v1 import asr_pb2 as pb
 from asr.v1 import asr_pb2_grpc as pb_grpc
 
@@ -337,6 +339,7 @@ def main():
                          "(brain=qwen + turn=server_vad/smart_turn); a session "
                          "that asks for transcription is rejected with an error.")
     args = ap.parse_args()
+    host = worker_bind.bind_host()
 
     logging.basicConfig(level=logging.INFO,
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -370,9 +373,7 @@ def main():
         .ThreadPoolExecutor(max_workers=8),
         options=[("grpc.max_receive_message_length", 16 * 1024 * 1024)])
     pb_grpc.add_AsrEngineServicer_to_server(servicer, server)
-    server.add_insecure_port(f"[::]:{args.port}")
-    server.start()
-    log.info("ASR worker READY on :%d", args.port)
+    worker_bind.start_grpc(server, host, args.port, log, "ASR worker")
     server.wait_for_termination()
 
 

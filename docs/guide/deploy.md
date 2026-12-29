@@ -28,12 +28,21 @@ The knobs you will actually touch:
 | `AVATAR_GPU`, `FLASHHEAD_GPU`, `CORED_GPUS` | CDI GPU index per service. `CORED_GPUS=all` lets the pool see every card. |
 | `CORED_HTTP_PORT`, `CORED_TLS_PORT`, `ADMIN_TLS_PORT` | Visitor HTTP, visitor HTTPS, admin HTTPS. Production defaults 8020 / 8443 / 9443. |
 | `AVATAR_ADDR`, `ASR_ADDR`, `TURN_ADDR` | gRPC workers cored dials. Point at remote hosts to split the deployment. |
+| `MYNAH_WORKER_BIND` | Optional worker listen IP. Use a bare IPv4 or IPv6 address (e.g. `::1`) without brackets or a port. Unset or empty keeps the defaults. |
 | `TTS_URL`, `VOICE` | OpenAI-compatible TTS base and default voice id. EdgeTTS ids look like `zh-CN-XiaoxiaoNeural`. |
 | `LLM_URL`, `LLM_MODEL`, `LLM_KEY` | Conversation model. Blank key for ollama. |
 | `CORED_TLS_CERT`, `CORED_TLS_KEY` | Certificate files under `tls/` (bind-mounted read-only). |
 | `PL_DB_DSN` | Postgres DSN when the database runs outside compose. |
 
-Every value can also be changed later in the console's 配置中心 and applies without a restart; the database layer wins over flags, flags win over built-in defaults.
+For settings available in the console's 配置中心, changes apply without a restart. The database layer wins over flags, and flags win over built-in defaults.
+
+### Restrict worker access
+
+Both Compose stacks use host networking. On a single host, set `MYNAH_WORKER_BIND=127.0.0.1` in `.env` or `.env.prod` to make workers listen only on loopback. Recreate cored and the affected workers after changing it. cored passes the setting to new avatar pool workers.
+
+By default, FlashHead, MuseTalk, wav2lipLS, ASR and turn listen on `[::]` for gRPC, and EdgeTTS listens on `0.0.0.0` for HTTP. The ASR auxiliary HTTP endpoint and `avatartrain` keep their loopback defaults.
+
+For a split deployment, use a private IP on the worker host and restrict access with a firewall. Check that cored can still reach each worker. The bind setting leaves cored's connection addresses unchanged, including `WORKER_POOL` in production. Mandatory loopback binding and mutual TLS (mTLS) remain open decisions.
 
 ## Production bring-up
 
@@ -92,6 +101,7 @@ Everything stateful is in Postgres (config, channels, knowledge base) and under 
 | 8443 | visitor pages and WebRTC signaling | yes, this is what visitors hit |
 | 9443 | admin console and API | only to admins; put it behind a VPN or IP allow-list |
 | 8020 | visitor HTTP (no TLS) | no, local only |
+| 8091 | EdgeTTS HTTP | no |
 | 94xx | gRPC workers | no |
 
 WebRTC media itself is UDP; the default configuration uses a public STUN server and host candidates. Behind strict NAT you will want a TURN server; set it via the `--stun` flag or 配置中心 → system.
