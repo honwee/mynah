@@ -124,6 +124,55 @@ func TestBuildWorkerSpecOptionalBind(t *testing.T) {
 	}
 }
 
+func TestBuildWorkerSpecOptionalMuseTalkBakeRoot(t *testing.T) {
+	for _, e := range All() {
+		m := Material{ModelsDir: "/m", RepoDir: "/r", AvatarDir: "/trusted/bakes/demo"}
+		want, err := e.BuildWorkerSpec(m, 9418)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range want.Env {
+			if strings.HasPrefix(entry, "MYNAH_MUSETALK_BAKE_ROOT=") {
+				t.Fatalf("%s sets a bake root by default: %s", e.Name, entry)
+			}
+		}
+
+		m.BakeRoot = "/trusted/bakes"
+		got, err := e.BuildWorkerSpec(m, 9418)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if e.Name == "musetalk" {
+			want.Env = append(want.Env, "MYNAH_MUSETALK_BAKE_ROOT=/trusted/bakes")
+			want.Binds = []string{"/r:/r:ro", "/m:/m:ro", "/trusted/bakes:/trusted/bakes:ro"}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("%s worker spec = %+v, want %+v", e.Name, got, want)
+		}
+	}
+}
+
+func TestMuseTalkBakeRootMount(t *testing.T) {
+	mt, _ := Get("musetalk")
+	m := Material{ModelsDir: "/m", RepoDir: "/r", AvatarDir: "/trusted/demo", BakeRoot: "/trusted/"}
+	if reason := mt.ValidateMaterial(m, fakeStat("/m", "/r", m.AvatarDir)); !strings.Contains(reason, "MYNAH_MUSETALK_BAKE_ROOT") {
+		t.Errorf("missing bake root not reported: %q", reason)
+	}
+	stat := fakeStat("/m", "/r", m.AvatarDir, "/trusted")
+	if reason := mt.ValidateMaterial(m, stat); reason != "" {
+		t.Fatalf("valid root rejected: %s", reason)
+	}
+	for _, root := range []string{"relative", "/", "/tmp/..", "/tmp/../trusted", "/trusted:rw"} {
+		m.BakeRoot = root
+		if reason := mt.ValidateMaterial(m, stat); reason == "" {
+			t.Errorf("preflight accepted invalid mount %q", root)
+		}
+		if _, err := mt.BuildWorkerSpec(m, 9418); err == nil {
+			t.Errorf("worker spec accepted invalid mount %q", root)
+		}
+	}
+}
+
 func TestBuildWorkerSpecRefusesUnknownEngine(t *testing.T) {
 	unknown := Engine{Name: "nope", Image: "i", Script: "s"}
 	if _, err := unknown.BuildWorkerSpec(Material{}, 9418); err == nil {

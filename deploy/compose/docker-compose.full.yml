@@ -48,6 +48,7 @@ x-musetalk: &musetalk-base
     - nvidia.com/gpu=${MUSETALK_GPU:-1}
   environment:
     - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
+    - MYNAH_MUSETALK_BAKE_ROOT=${MYNAH_MUSETALK_BAKE_ROOT:-}
     - PERSONALIVE_GEN=/app/gen/python
     - CUDA_VISIBLE_DEVICES=0        # CDI maps the requested GPU to index 0
     - XDG_CACHE_HOME=/cache
@@ -70,7 +71,9 @@ x-musetalk: &musetalk-base
     # Same in-container path as on the host: these are passed as CLI args.
     - ${MUSETALK_REPO:?set MUSETALK_REPO}:${MUSETALK_REPO:?}:ro
     - ${MUSETALK_MODELS_DIR:?set MUSETALK_MODELS_DIR}:${MUSETALK_MODELS_DIR:?}:ro
-    - ${MUSETALK_AVATAR_DIR:?set MUSETALK_AVATAR_DIR}:${MUSETALK_AVATAR_DIR:?}:ro
+    # When restricted, mount the trusted tree so a symlink at the default
+    # avatar is visible to the worker's path checks instead of resolved by Docker.
+    - ${MYNAH_MUSETALK_BAKE_ROOT:-${MUSETALK_AVATAR_DIR:?set MUSETALK_AVATAR_DIR}}:${MYNAH_MUSETALK_BAKE_ROOT:-${MUSETALK_AVATAR_DIR:?}}:ro
     - avatar-cache:/cache
 
 services:
@@ -137,7 +140,9 @@ services:
       # publish one (the last step of an avatar bake), so this mount is
       # read-write. The workers are what actually read the frames. Same path on
       # both sides so the id it hands to a worker resolves there too.
-      - ${AVATAR_BAKES_DIR:?set AVATAR_BAKES_DIR in .env.prod}:${AVATAR_BAKES_DIR:?set AVATAR_BAKES_DIR in .env.prod}
+      # With containment enabled, mount the root so cored can check any
+      # symlinks along the path to a nested catalog before publishing.
+      - ${MYNAH_MUSETALK_BAKE_ROOT:-${AVATAR_BAKES_DIR:?set AVATAR_BAKES_DIR in .env.prod}}:${MYNAH_MUSETALK_BAKE_ROOT:-${AVATAR_BAKES_DIR:?}}
       # Bake scratch: uploaded videos and extracted frames. cored writes here
       # and bind-mounts the same host path into the one-shot bake container, so
       # the path must be identical inside and out.
@@ -160,6 +165,7 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
       - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
+      - MYNAH_MUSETALK_BAKE_ROOT=${MYNAH_MUSETALK_BAKE_ROOT:-}
       - QWEN_RT_KEY=${QWEN_RT_KEY:?set QWEN_RT_KEY in .env.prod}
       # 待机烘焙链的三个接头（internal/avatarbake）。默认值指向 /data/personalive，
       # 那是 8 卡时代的老盘，早已不存在 —— 不显式给就等于这条链哑着。
@@ -238,7 +244,7 @@ services:
       # Baked avatars: scanned at startup so the console can offer them as
       # bindable appearances. Path must be what the WORKERS see, since cored
       # forwards it verbatim as cond_image.
-      - --avatar-bakes-dir=${AVATAR_BAKES_DIR:-}
+      - --avatar-bakes-dir=${AVATAR_BAKES_DIR:?set AVATAR_BAKES_DIR in .env.prod}
       # Avatar baking: uploaded video -> frames -> MuseTalk avatar directory,
       # run as two one-shot containers off the docker socket above. The image is
       # the serving image plus ffmpeg and face_alignment; build it with
@@ -276,7 +282,7 @@ services:
       - --port=${MUSETALK_PORT:-9414}
       - --models-dir=${MUSETALK_MODELS_DIR}
       - --musetalk-repo=${MUSETALK_REPO}
-      - --avatar-dir=${MUSETALK_AVATAR_DIR}
+      - --avatar-dir=${MUSETALK_AVATAR_DIR:?set MUSETALK_AVATAR_DIR}
 
   musetalk2:
     <<: *musetalk-base
@@ -286,7 +292,7 @@ services:
       - --port=${MUSETALK2_PORT:-9417}
       - --models-dir=${MUSETALK_MODELS_DIR}
       - --musetalk-repo=${MUSETALK_REPO}
-      - --avatar-dir=${MUSETALK_AVATAR_DIR}
+      - --avatar-dir=${MUSETALK_AVATAR_DIR:?set MUSETALK_AVATAR_DIR}
 
   # ---- 待机烘焙 worker（:9405，LivePortrait + FlashHead）---------------------
   # 控制台「烘焙待机」那条链的执行端：cored 把作业 POST 到这里，它 fork 出

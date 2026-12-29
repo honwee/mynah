@@ -31,20 +31,22 @@ def load_worker(name):
 # Exercise the actual Session generators, including their request threads.
 # Stub the model, gRPC messages and codecs without changing other tests' imports.
 pb = SimpleNamespace(ServerFrame=Frame, Ready=SimpleNamespace, EngineError=SimpleNamespace,
+                     PreloadReply=SimpleNamespace,
                      VideoFrame=SimpleNamespace, AudioFrame=SimpleNamespace, Stats=SimpleNamespace)
 stubs = {
     "avatarengine.v1": SimpleNamespace(avatarengine_pb2=pb,
                                       avatarengine_pb2_grpc=SimpleNamespace(AvatarEngineServicer=object)),
-    "grpc": Mock(), "av": Mock(), "cv2": Mock(),
+    "grpc": Mock(), "av": Mock(), "cv2": Mock(), "tqdm": Mock(),
     "torch": SimpleNamespace(inference_mode=lambda: lambda fn: fn, load=Mock()),
     "flash_head.inference": Mock(), "flashhead_engine": Mock(),
 }
-with patch.dict(sys.modules, stubs), patch.object(sys, "path", sys.path.copy()), \
+with patch.dict(sys.modules, stubs), patch.object(sys, "path", [str(Path(__file__).parent), *sys.path]), \
         patch.dict(os.environ, FLASHHEAD_DIR=os.getcwd()), patch("logging.basicConfig"):
     common = load_worker("avatar_common")
     sys.modules["avatar_common"] = common
     flash = load_worker("server")
     muse = load_worker("musetalk_engine")
+    bake = load_worker("bake_musetalk_avatar")
     ls = load_worker("wav2lipls_engine")
 
 
@@ -211,6 +213,7 @@ class AvatarSessionTest(unittest.TestCase):
         self.addCleanup(stack.close)
         self.enter = stack.enter_context
         self.root = Path(self.enter(TemporaryDirectory()))
+        self.enter(patch.dict(os.environ, MYNAH_MUSETALK_BAKE_ROOT=""))
         for module in (common, flash):
             self.enter(patch.multiple(module, VP8StreamEncoder=Encoder, OpusStreamEncoder=Encoder))
 
@@ -337,6 +340,118 @@ class AvatarSessionTest(unittest.TestCase):
         self.assert_face(service, "", b"C" * 48)
         self.assert_face(service, "", b"A" * 48, "default")
         self.assert_face(service, "/assets/mynah-default.jpg", b"A" * 48, "default")
+
+    def trusted_bake(self):
+        # Include glob metacharacters to ensure the checked directory is
+        # exactly the one used to enumerate images.
+        avatar = self.root / "bakes" / "[C]"
+        for name in ("full_imgs", "mask"):
+            directory = avatar / name
+            directory.mkdir(parents=True)
+            (directory / "0000.png").touch()
+        for name in ("coords.pkl", "mask_coords.pkl", "latents.pt"):
+            (avatar / name).touch()
+        os.environ["MYNAH_MUSETALK_BAKE_ROOT"] = str(avatar.parent)
+        return avatar
+
+    def test_musetalk_rejects_outside_startup_directory_before_preloading(self):
+        avatar = self.trusted_bake()
+        for selection in (str(self.root), {"C": str(avatar), "outside": str(self.root)}):
+            with self.subTest(selection=selection), patch.object(muse, "load_avatar_data") as load:
+                with self.assertRaisesRegex(ValueError, "MYNAH_MUSETALK_BAKE_ROOT"):
+                    muse.MuseTalkEngine(selection, "models", "repo")
+                load.assert_not_called()
+
+    def test_musetalk_rejected_session_and_preload_leave_cache_untouched(self):
+        avatar = self.trusted_bake()
+        link = avatar.with_name("link")
+        link.symlink_to(avatar)
+        engine = muse_engine()
+        service = common.AvatarSessionServicer(engine, self.dims)
+        unpickle = self.enter(patch.object(muse.pickle, "load", return_value=[(0, 0, 4, 4)]))
+        load = self.enter(patch.object(muse.torch, "load", return_value=[Mock(shape=(1, 8, 32, 32))]))
+        read = self.enter(patch.object(muse.cv2, "imread", return_value=np.full((4, 4, 3), ord("C"), np.uint8)))
+        self.enter(patch.object(muse.cv2, "cvtColor", side_effect=lambda img, code: img))
+        self.assertTrue(service.Preload(Frame(avatar=str(link)), None).ready)
+        self.assert_face(service, str(link), b"C" * 48)
+        self.assert_face(service, "", b"A" * 48, "default")
+        before = engine.avatars.copy()
+        self.assertEqual(engine._lru, [str(link), "A"])
+        for mock in (unpickle, load, read):
+            mock.reset_mock()
+
+        outside = self.root / "bakes-other"
+        outside.mkdir()
+        link.unlink()
+        link.symlink_to(outside)  # Cache hits must also honor the boundary.
+        for path in (link, outside, avatar.parent):
+            with self.subTest(path=path):
+                self.assertIn("MYNAH_MUSETALK_BAKE_ROOT", self.assert_rejected(service, str(path)))
+                with self.assertLogs("avatar-worker", level="WARNING"):
+                    reply = service.Preload(Frame(avatar=str(path)), None)
+                self.assertFalse(reply.ready)
+                self.assertEqual(engine.active_avatar, "A")
+                self.assertIs(engine.frame_list, before["A"]["frames"])
+                self.assertEqual(engine._lru, [str(link), "A"])
+                self.assertEqual(engine.avatars, before)
+        for mock in (unpickle, load, read):
+            mock.assert_not_called()
+
+    def test_musetalk_checks_all_artifacts_before_deserializing(self):
+        avatar = self.trusted_bake()
+        (avatar / "avator_info.json").touch()
+        engine = muse_engine()
+        unpickle = self.enter(patch.object(muse.pickle, "load"))
+        load = self.enter(patch.object(muse.torch, "load"))
+        read = self.enter(patch.object(muse.cv2, "imread"))
+        for name in ("coords.pkl", "mask_coords.pkl", "latents.pt", "avator_info.json",
+                     "full_imgs", "mask", "full_imgs/0000.png", "mask/0000.png"):
+            with self.subTest(name=name):
+                path = avatar / name
+                outside = self.root / "moved"
+                path.rename(outside)
+                path.symlink_to(outside)
+                with self.assertRaisesRegex(ValueError, "MYNAH_MUSETALK_BAKE_ROOT"):
+                    engine.load_avatar(str(avatar))
+                with self.assertRaisesRegex(ValueError, "MYNAH_MUSETALK_BAKE_ROOT"):
+                    engine.preload_avatar(str(avatar))
+                path.unlink()
+                outside.rename(path)
+        for mock in (unpickle, load, read):
+            mock.assert_not_called()
+        self.assertEqual(engine._lru, ["A"])
+        self.assertIs(engine.frame_list, engine.avatars["A"]["frames"])
+
+    def test_musetalk_rejected_output_never_removes_or_creates_directories(self):
+        avatar = self.trusted_bake()
+        escape = avatar.with_name("escape")
+        escape.symlink_to(self.root)
+        alias = avatar.with_name("alias")
+        alias.symlink_to(avatar)
+        with patch.object(bake.shutil, "rmtree") as remove, patch.object(bake.os, "makedirs") as create, \
+                patch.object(bake, "load_musetalk") as imports:
+            for path in (avatar.parent, self.root, escape, escape / "new", alias):
+                argv = ["bake", "--frames", "frames", "--out", str(path)]
+                with self.subTest(path=path), patch.object(sys, "argv", argv), self.assertRaises(ValueError):
+                    bake.main()
+            imports.assert_not_called()
+            remove.assert_not_called()
+            create.assert_not_called()
+
+    def test_musetalk_bake_can_prepare_allowed_output(self):
+        avatar = self.trusted_bake()
+        new = avatar.parent / "nested" / ".staging-1"
+        for path in (avatar, new, self.root / "legacy"):
+            if path.name == "legacy":
+                os.environ["MYNAH_MUSETALK_BAKE_ROOT"] = ""
+            argv = ["bake", "--frames", str(self.root / "empty"), "--out", str(path)]
+            with self.subTest(path=path), patch.object(sys, "argv", argv), \
+                    patch.object(bake, "load_musetalk", return_value=(None, None, None)):
+                with self.assertRaisesRegex(SystemExit, "no frames"):
+                    bake.main()
+                self.assertTrue((path / "full_imgs").is_dir())
+                self.assertTrue((path / "mask").is_dir())
+                self.assertFalse((path / "latents.pt").exists())
 
     def test_type_error_does_not_retry_without_avatar(self):
         engine = FlashEngine("A")

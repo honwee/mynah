@@ -39,6 +39,11 @@ import cv2
 import numpy as np
 import torch
 
+if __package__:
+    from .bake_paths import bake_path, bake_root
+else:
+    from bake_paths import bake_path, bake_root
+
 log = logging.getLogger("avatar-worker")
 
 SR = 16000
@@ -74,6 +79,12 @@ def _sorted_imgs(d):
     return sorted(gl, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
 
 
+def _checked_imgs(directory, root):
+    # Escape the directory so glob cannot expand it to a different bake.
+    directory = bake_path(directory, root)
+    return [bake_path(p, root) for p in _sorted_imgs(glob.escape(directory))]
+
+
 def _frame_size(frame):
     h, w = frame.shape[:2]
     return h - (h % 2), w - (w % 2)
@@ -82,14 +93,25 @@ def _frame_size(frame):
 def load_avatar_data(avatar_dir):
     """Load a MuseTalk v1.5 bake. The cycle lists already contain the
     forward+reversed mirror, so plain modulo indexing ping-pongs for free."""
-    with open(os.path.join(avatar_dir, "coords.pkl"), "rb") as f:
+    root = bake_root()
+    avatar_dir = bake_path(avatar_dir, root)
+    coords_path = bake_path(os.path.join(avatar_dir, "coords.pkl"), root)
+    mask_coords_path = bake_path(os.path.join(avatar_dir, "mask_coords.pkl"), root)
+    latents_path = bake_path(os.path.join(avatar_dir, "latents.pt"), root)
+    info_path = bake_path(os.path.join(avatar_dir, "avator_info.json"), root, allow_missing=True)
+    frame_dir = os.path.join(avatar_dir, "full_imgs")
+    mask_dir = os.path.join(avatar_dir, "mask")
+    if root:
+        # Check the entire bake before unpickling even the first artifact.
+        frame_paths = _checked_imgs(frame_dir, root)
+        mask_paths = _checked_imgs(mask_dir, root)
+    with open(coords_path, "rb") as f:
         coords = pickle.load(f)
-    with open(os.path.join(avatar_dir, "mask_coords.pkl"), "rb") as f:
+    with open(mask_coords_path, "rb") as f:
         mask_coords = pickle.load(f)
-    frames = _read_imgs(_sorted_imgs(os.path.join(avatar_dir, "full_imgs")))
-    masks = _read_imgs(_sorted_imgs(os.path.join(avatar_dir, "mask")))
-    latents = torch.load(os.path.join(avatar_dir, "latents.pt"), map_location="cpu")
-    info_path = os.path.join(avatar_dir, "avator_info.json")
+    frames = _read_imgs(frame_paths if root else _sorted_imgs(frame_dir))
+    masks = _read_imgs(mask_paths if root else _sorted_imgs(mask_dir))
+    latents = torch.load(latents_path, map_location="cpu")
     if os.path.exists(info_path):
         with open(info_path) as f:
             log.info("avatar info: %s", json.dumps(json.load(f), ensure_ascii=False))
@@ -119,6 +141,17 @@ class MuseTalkEngine:
         All avatars MUST share one resolution: cored is told the frame size once
         at Ready and builds its encoders from it, so a mid-worker switch to a
         different size would desynchronize the video pipeline."""
+        if isinstance(avatar_dir, dict):
+            avatar_map = dict(avatar_dir)
+        else:
+            avatar_map = {os.path.basename(os.path.normpath(avatar_dir)): avatar_dir}
+        # Refuse an out-of-tree startup selection before initializing models
+        # or loading any of the other preloads.
+        root = bake_root()
+        if root:
+            for path in avatar_map.values():
+                bake_path(path, root)
+
         # musetalk package (models/, utils/) lives in the upstream repo tree
         if musetalk_repo and musetalk_repo not in sys.path:
             sys.path.insert(0, musetalk_repo)
@@ -151,11 +184,6 @@ class MuseTalkEngine:
         self.whisper = WhisperModel.from_pretrained(os.path.join(models_dir, "whisper"))
         self.whisper = self.whisper.to(device=self.device, dtype=self.dtype).eval()
         self.whisper.requires_grad_(False)
-
-        if isinstance(avatar_dir, dict):
-            avatar_map = dict(avatar_dir)
-        else:
-            avatar_map = {os.path.basename(os.path.normpath(avatar_dir)): avatar_dir}
 
         self.avatars = {}
         for aid, adir in avatar_map.items():
@@ -228,8 +256,8 @@ class MuseTalkEngine:
         """Load a bake cored asked for that was not preloaded.
 
         This is what makes cored the owner of avatar selection: it can point a
-        session at ANY bake directory, not only the ones named on the worker's
-        command line. The cost is real — ~15s to decode 484 PNGs — so it stalls
+        session at any permitted bake directory, even if it wasn't preloaded.
+        The cost is real — ~15s to decode 484 PNGs — so it stalls
         the session that triggers it. Preloading (--avatar-dir) is the cache
         that keeps the common cases instant; this is the fallback that keeps
         the system correct when the cache misses.
@@ -278,6 +306,11 @@ class MuseTalkEngine:
         avatar = (avatar or "").strip()
         if not avatar:
             raise ValueError("empty avatar")
+        # Boot IDs name already-validated bakes. Recheck directory requests
+        # even on a cache hit, before touching the LRU or switching avatars.
+        if (avatar not in self._preloaded or os.path.basename(avatar) != avatar
+                or avatar in (".", "..")):
+            bake_path(avatar, bake_root())
         if avatar in self.avatars:
             if avatar in self._lru:
                 self._lru.remove(avatar)

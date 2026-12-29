@@ -803,10 +803,11 @@ func Main(opts Options) {
 		// a DB for the job queue. Missing material leaves this nil and the
 		// console hides the panel rather than offering an upload that fails
 		// after the video is already on disk.
+		bakeRoot := os.Getenv("MYNAH_MUSETALK_BAKE_ROOT")
 		var avatarBaker *mtbake.Runner
 		if dockerSup != nil && db != nil {
 			bakeCfg := mtbake.Config{
-				Image: *bakeImage, WorkDir: *bakeWorkDir, BakesDir: *bakesDir,
+				Image: *bakeImage, WorkDir: *bakeWorkDir, BakesDir: *bakesDir, BakeRoot: bakeRoot,
 				RepoDir: *mtRepoDir, ModelsDir: *mtModelsDir,
 				WorkersDir: *poolWorkersDir, TorchCache: *bakeTorchCache,
 				GPU: *poolGPU,
@@ -839,6 +840,7 @@ func Main(opts Options) {
 					GPU: *poolGPU, WorkersDir: *poolWorkersDir, GenDir: *poolGenDir,
 					CacheVolume: *poolCacheVolume,
 					WorkerBind:  workerBind,
+					BakeRoot:    bakeRoot,
 				},
 				"flashhead": {
 					RepoDir: *fhRepoDir, AvatarImage: *fhAvatarImage,

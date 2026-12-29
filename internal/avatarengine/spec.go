@@ -44,6 +44,21 @@ type Material struct {
 	CacheVolume string `json:"cache_volume,omitempty"`
 	// WorkerBind is cored's optional MYNAH_WORKER_BIND override for new workers.
 	WorkerBind string `json:"-"`
+	// BakeRoot is the optional trusted directory for MuseTalk bakes.
+	BakeRoot string `json:"-"`
+}
+
+// Bind the trusted tree so the worker can resolve symlinks in the avatar path.
+// Docker follows the source symlink before mounting an individual avatar.
+func (m Material) museTalkAvatarMount() (string, error) {
+	if m.BakeRoot == "" {
+		return m.AvatarDir, nil
+	}
+	root := filepath.Clean(m.BakeRoot)
+	if !filepath.IsAbs(root) || root == "/" || strings.Contains(root, ":") || root != strings.TrimRight(m.BakeRoot, "/") {
+		return "", fmt.Errorf("MYNAH_MUSETALK_BAKE_ROOT 必须是规范的绝对目录，不能为 / 或包含冒号")
+	}
+	return root, nil
 }
 
 // Validate checks that everything this engine needs is declared AND present on
@@ -71,10 +86,17 @@ func (e Engine) ValidateMaterial(m Material, statFn func(string) error) string {
 	var reqs []req
 	switch e.Name {
 	case "musetalk":
+		root, err := m.museTalkAvatarMount()
+		if err != nil {
+			return err.Error()
+		}
 		reqs = []req{
 			{"模型目录 (models_dir)", m.ModelsDir, true},
 			{"MuseTalk 仓库 (repo_dir)", m.RepoDir, true},
 			{"烘焙素材目录 (avatar_dir)", m.AvatarDir, true},
+		}
+		if m.BakeRoot != "" {
+			reqs = append(reqs, req{"MYNAH_MUSETALK_BAKE_ROOT", root, true})
 		}
 	case "flashhead":
 		reqs = []req{
@@ -160,13 +182,20 @@ func (e Engine) BuildWorkerSpec(m Material, port int) (WorkerSpec, error) {
 
 	switch e.Name {
 	case "musetalk":
+		mount, err := m.museTalkAvatarMount()
+		if err != nil {
+			return WorkerSpec{}, err
+		}
 		spec.Cmd = []string{e.Script,
 			fmt.Sprintf("--port=%d", port),
 			"--models-dir=" + m.ModelsDir,
 			"--musetalk-repo=" + m.RepoDir,
 			"--avatar-dir=" + m.AvatarDir,
 		}
-		spec.Binds = append(spec.Binds, same(m.RepoDir), same(m.ModelsDir), same(m.AvatarDir))
+		spec.Binds = append(spec.Binds, same(m.RepoDir), same(m.ModelsDir), same(mount))
+		if m.BakeRoot != "" {
+			spec.Env = append(spec.Env, "MYNAH_MUSETALK_BAKE_ROOT="+m.BakeRoot)
+		}
 	case "flashhead":
 		spec.Cmd = []string{e.Script,
 			fmt.Sprintf("--port=%d", port),

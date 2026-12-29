@@ -1,9 +1,17 @@
 package mtbake
 
 import (
+	"context"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+
+	"mynah/core"
+	"mynah/internal/supervisor"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // The name becomes BOTH a filesystem path component and a catalog id, so
@@ -46,7 +54,7 @@ func TestPublishReplacesAnExistingAvatar(t *testing.T) {
 	stage := filepath.Join(root, ".staging-7")
 	stageOutput(t, stage, 3) // the rebake
 
-	n, err := publish(stage, dest)
+	n, err := publish(nil, stage, dest)
 	if err != nil {
 		t.Fatalf("publish: %v", err)
 	}
@@ -80,7 +88,7 @@ func TestPublishRefusesEmptyOutputAndKeepsTheOldAvatar(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := publish(stage, dest); err == nil {
+	if _, err := publish(nil, stage, dest); err == nil {
 		t.Fatal("publish accepted an empty bake")
 	}
 	got, _ := filepath.Glob(filepath.Join(dest, "full_imgs", "*.png"))
@@ -94,7 +102,7 @@ func TestPublishCreatesANewAvatar(t *testing.T) {
 	root := t.TempDir()
 	stage := filepath.Join(root, ".staging-9")
 	stageOutput(t, stage, 2)
-	if _, err := publish(stage, filepath.Join(root, "brand_new")); err != nil {
+	if _, err := publish(nil, stage, filepath.Join(root, "brand_new")); err != nil {
 		t.Fatalf("publish: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "brand_new", "full_imgs")); err != nil {
@@ -140,5 +148,225 @@ func TestBBoxRangeIsParsedFromTheBakeOutput(t *testing.T) {
 		if bboxRangeRE.MatchString(other) {
 			t.Errorf("bboxRangeRE matched unrelated line %q", other)
 		}
+	}
+}
+
+func TestBakeRootCatalog(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "bakes")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"outside": "..", "broken": "missing", "alias": ".",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := Config{WorkDir: t.TempDir(), RepoDir: "repo", ModelsDir: "models", WorkersDir: "workers"}
+	for _, tc := range []struct {
+		root, dir string
+		ok        bool
+	}{
+		{"", base, true},
+		{"relative", root, false},
+		{"/", root, false},
+		{root + "/", root, true},
+		{root, root, true},
+		{root, filepath.Join(root, "nested", "missing"), true},
+		{root, filepath.Join(root, "alias", "new"), true},
+		{root, root + "-other", false},
+		{root, filepath.Join(root, "outside", "missing"), false},
+		{root, filepath.Join(root, "broken", "missing"), false},
+		{root, root + "/outside/../catalog", false},
+	} {
+		cfg.BakeRoot, cfg.BakesDir = tc.root, tc.dir
+		if err := cfg.Ready(); (err == nil) != tc.ok {
+			t.Errorf("root %q catalog %q: Ready = %v, want ok=%v", tc.root, tc.dir, err, tc.ok)
+		}
+	}
+}
+
+func TestPublishChecksEveryPathBeforeMutation(t *testing.T) {
+	const stage, dest = ".staging-7", "leiya"
+	for _, tc := range []struct{ path, target string }{
+		{stage, "../outside"}, {dest, "../outside"}, {dest + ".replaced", "../outside"},
+		{dest, "."}, {stage, "missing"}, {stage, dest}, {dest + ".replaced", "../missing"},
+		{filepath.Join(stage, "full_imgs"), "../.."},
+	} {
+		t.Run(tc.path+"-"+tc.target, func(t *testing.T) {
+			base := t.TempDir()
+			catalog := filepath.Join(base, "bakes")
+			stageOutput(t, filepath.Join(base, "outside"), 1)
+			for _, path := range []string{stage, dest, dest + ".replaced"} {
+				if path != tc.path {
+					stageOutput(t, filepath.Join(catalog, path), 1)
+				}
+			}
+			link := filepath.Join(catalog, tc.path)
+			if tc.path == filepath.Join(stage, "full_imgs") {
+				if err := os.RemoveAll(link); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(base, "outside.png"), nil, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.Symlink(tc.target, link); err != nil {
+				t.Fatal(err)
+			}
+			root, err := os.OpenRoot(catalog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer root.Close()
+			if _, err := publish(root, stage, dest); err == nil {
+				t.Fatal("published despite unsafe path")
+			}
+			if _, err := os.Readlink(link); err != nil {
+				t.Errorf("unsafe symlink was mutated: %v", err)
+			}
+			for _, path := range []string{stage, dest, dest + ".replaced", "../outside"} {
+				if _, err := os.Lstat(filepath.Join(catalog, path)); err != nil {
+					t.Errorf("removed %q before rejecting publication: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestPublishRootAndRecovery(t *testing.T) {
+	dir := t.TempDir()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	for _, path := range []string{".", "sub/..", "../sibling", dir} {
+		if err := checkPublication(root, ".staging-8", path); err == nil {
+			t.Errorf("accepted destination %q", path)
+		}
+	}
+	// Moving dest aside also moves this deliberately nested stage, forcing
+	// the second rename to fail. The original avatar must be put back.
+	stageOutput(t, filepath.Join(dir, "leiya"), 1)
+	stageOutput(t, filepath.Join(dir, "leiya", ".stage"), 2)
+	if _, err := publish(root, "leiya/.stage", "leiya"); err == nil {
+		t.Fatal("expected second rename to fail")
+	}
+	if _, err := root.Stat("leiya/full_imgs/a.png"); err != nil {
+		t.Fatalf("original avatar was not restored: %v", err)
+	}
+}
+
+type fakeBake struct {
+	core.DBConn
+	run     func(supervisor.RunSpec) int
+	failure string
+}
+
+func (f *fakeBake) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
+	if strings.Contains(sql, "status='failed'") {
+		f.failure = args[1].(string)
+	}
+	return pgconn.NewCommandTag("UPDATE 1"), nil
+}
+
+func (f *fakeBake) RunOnce(_ context.Context, spec supervisor.RunSpec, _ func(string)) (int, error) {
+	return f.run(spec), nil
+}
+
+func TestRunnerBakeRoot(t *testing.T) {
+	for _, scenario := range []string{"disabled", "enabled", "invalid name", "invalid upload", "unsafe backup", "swapped stage"} {
+		t.Run(scenario, func(t *testing.T) {
+			base := t.TempDir()
+			cfg := Config{BakeRoot: base, BakesDir: filepath.Join(base, "bakes[1]"), WorkDir: t.TempDir()}
+			if scenario == "disabled" {
+				cfg.BakeRoot, cfg.BakesDir = "", base
+			}
+			dest := filepath.Join(cfg.BakesDir, "leiya")
+			stage := filepath.Join(cfg.BakesDir, ".staging-7")
+			stageOutput(t, dest, 1)
+			uploads := filepath.Join(cfg.WorkDir, "uploads")
+			if err := os.Mkdir(uploads, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			job := &Job{ID: 7, Name: "leiya", SourceVideo: filepath.Join(uploads, "leiya.mp4")}
+			if scenario == "invalid upload" {
+				job.SourceVideo = filepath.Join(t.TempDir(), "leiya.mp4")
+			}
+			if err := os.WriteFile(job.SourceVideo, nil, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "invalid name" {
+				job.Name = "../escape"
+			}
+			if scenario == "unsafe backup" {
+				if err := os.Symlink(t.TempDir(), dest+".replaced"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			fake := &fakeBake{run: func(spec supervisor.RunSpec) int {
+				if scenario == "invalid name" || scenario == "invalid upload" || scenario == "unsafe backup" {
+					t.Fatal("container started despite unsafe paths")
+				}
+				if len(spec.Entrypoint) != 0 {
+					if err := os.WriteFile(filepath.Join(spec.WorkingDir, "frames", "0.png"), nil, 0o644); err != nil {
+						t.Fatal(err)
+					}
+					return 0
+				}
+				var env string
+				for _, v := range spec.Env {
+					if strings.HasPrefix(v, bakeRootEnv+"=") {
+						env = v
+					}
+				}
+				if (cfg.BakeRoot == "" && env != "") || (cfg.BakeRoot != "" && env != bakeRootEnv+"="+base) {
+					t.Errorf("unexpected bake environment %v", spec.Env)
+				}
+				if idx := slices.Index(spec.Cmd, "--out"); idx < 0 || spec.Cmd[idx+1] != stage {
+					t.Errorf("unexpected bake command %v", spec.Cmd)
+				}
+				if !slices.Contains(spec.Binds, base+":"+base) {
+					t.Errorf("missing output mount in %v", spec.Binds)
+				}
+				if scenario == "swapped stage" {
+					if err := os.Symlink(t.TempDir(), stage); err != nil {
+						t.Fatal(err)
+					}
+					return 1
+				}
+				stageOutput(t, stage, 2)
+				return 0
+			}}
+			NewRunner(fake, fake, cfg, nil).bake(t.Context(), job)
+			success := scenario == "enabled" || scenario == "disabled"
+			if success != (fake.failure == "") {
+				t.Fatalf("unexpected job failure state %q", fake.failure)
+			}
+			if success {
+				if _, err := os.Stat(filepath.Join(dest, "full_imgs", "b.png")); err != nil {
+					t.Fatalf("new avatar missing: %v", err)
+				}
+			}
+			if scenario == "swapped stage" {
+				if _, err := os.Readlink(stage); err != nil {
+					t.Fatalf("deferred cleanup touched unsafe staging link: %v", err)
+				}
+			}
+			if scenario == "invalid upload" || scenario == "invalid name" {
+				if _, err := os.Stat(job.SourceVideo); err != nil {
+					t.Fatalf("removed untrusted input: %v", err)
+				}
+				return
+			}
+			for _, path := range []string{job.SourceVideo, filepath.Join(cfg.WorkDir, "job-7")} {
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Errorf("scratch survived cleanup: %s", path)
+				}
+			}
+		})
 	}
 }
