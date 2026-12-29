@@ -1,8 +1,8 @@
 # Mynah avatar lab
 
-This standalone browser experiment needs no build, model download, Mynah session,
-avatar worker or server GPU. It uses WebGL 2 and fetches pinned JavaScript modules
-from jsDelivr. Start in the repo root with Python 3.
+Local mode needs no build, model download, Mynah session, avatar worker or server
+GPU. It uses WebGL 2 and fetches pinned JavaScript modules from jsDelivr. Start
+in the repo root with Python 3.
 
 ```sh
 python3 -m http.server 8000 --bind 127.0.0.1 --directory web/vrm-demo
@@ -36,12 +36,47 @@ A quiet room, foreground tab and a small model make comparison easier.
 Files stay in the browser and are decoded in memory. Pip is built in code.
 You are responsible for rights to any model and audio you load. No third-party
 character is supplied or endorsed. See the [design and measurement notes](../../docs/design/vrm-browser-avatar-prototype.md)
-for the worker-free session proposal, dependency licenses and limitations.
+for the worker-free session design, dependency licenses and limitations.
 
-Run the pure mapping tests from the repo root with Node and no npm install.
+## Live replies
+
+Use a dedicated cored instance with a configured speech provider and a database.
+For example, set `DATABASE_URL` to your PostgreSQL DSN and use an empty pool.
 
 ```sh
-node --test web/vrm-demo/visemes.test.mjs
+go run ./cmd/cored --listen 127.0.0.1:8020 --db "$DATABASE_URL" \
+  --worker-pool 127.0.0.1:9414-9419 --web web/vrm-demo \
+  --stun= --ice-tcp 127.0.0.1:8444
+```
+
+Publish through the admin API with an admin bearer token. This example
+creates a public test channel on the loopback instance.
+
+```sh
+curl -fsS http://127.0.0.1:9080/api/v1/channels \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"Avatar lab","slug":"avatar-lab","audio_only":true,"max_concurrent":1,"greeting":"Welcome"}'
+```
+
+The console's share link still targets the video visitor page. For the example
+above, open [the live lab](http://127.0.0.1:8020/?slug=avatar-lab). For a
+token-protected channel, use its slug and append `&k=VISITOR_TOKEN` with the
+channel's visitor token. Keep admin credentials out of the lab URL.
+
+1. Click **Connect**. Check that the greeting plays once and the mouth moves.
+   The lab receives one WebRTC audio track. It sends no microphone or video.
+2. Enter a long line and press **Speak** to send the text for speech synthesis.
+   Press **Interrupt** mid-sentence. Playback should stop locally, then
+   `closed` should read 1.00 on the next frame. **Speak** again and check that
+   playback and mouth motion resume together.
+3. With the example's one-session limit, **Connect** in a second tab should
+   report HTTP 429. **Stop** or selecting a local source in the first tab
+   disconnects it. Retry in the second tab after the server releases the slot.
+
+Run the mapping and simulated channel tests with Node and no npm install.
+
+```sh
+node --test web/vrm-demo/*.test.mjs
 ```
 
 ## If the browser cannot reach jsDelivr
@@ -59,3 +94,5 @@ sed -e 's|https://cdn.jsdelivr.net/npm/three@0.180.0/|./node_modules/three/|g' \
 npm install --prefix "$preview" --prefer-offline --ignore-scripts --no-audit --no-fund three@0.180.0 @pixiv/three-vrm@3.4.2
 python3 -m http.server 8001 --bind 127.0.0.1 --directory "$preview"
 ```
+
+For live replies, pass `--web "$preview"` to cored and use its port.

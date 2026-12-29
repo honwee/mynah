@@ -11,7 +11,7 @@
 // condition, which here collapses to two inequalities:
 //
 //	for each engine E:  ∑ max_concurrent of channels bound to E  ≤  workers[E]
-//	overall:            ∑ max_concurrent of all enabled channels ≤  ∑ workers
+//	overall:            ∑ max_concurrent of enabled worker-backed channels ≤ ∑ workers
 //
 // Both must hold. Neither implies the other: two flashhead channels at 1 each
 // pass the total against a 2×musetalk pool, and one musetalk channel at 1 passes
@@ -31,7 +31,11 @@ import (
 	"mynah/internal/avatarengine"
 )
 
-// quotaOverride is the not-yet-saved channel a check is being run for.
+// Only the JSON boolean true opts out of worker demand. Older snapshots
+// have no such key and still need a worker, even with an empty avatar.
+const audioOnlySQL = `config @> '{"audio_only":true}'`
+
+// quotaOverride is the not-yet-saved worker-backed channel being checked.
 type quotaOverride struct {
 	// ID is the channel being edited; 0 means a channel being created.
 	ID int64
@@ -60,7 +64,7 @@ func (s *Server) poolDemand(ctx context.Context, override *quotaOverride) ([]cha
 	}
 	rows, err := s.deps.DB.Pool.Query(ctx,
 		`SELECT id, slug, max_concurrent, COALESCE(config->>'avatar', '')
-		   FROM channels WHERE enabled`)
+		   FROM channels WHERE enabled AND NOT (`+audioOnlySQL+`)`)
 	if err != nil {
 		return nil, err
 	}

@@ -78,6 +78,7 @@ type event struct {
 type Conn struct {
 	ws     *websocket.Conn
 	wmu    sync.Mutex // serialize writes (turn goroutine + Cancel)
+	manual sync.Mutex // only one manual turn can consume events, even during cancellation
 	events chan event
 	dead   chan struct{}
 	once   sync.Once
@@ -373,14 +374,21 @@ func (c *Conn) Serve(ctx context.Context, cb ServeEvents) error {
 			case "response.done":
 				c.smu.Lock()
 				done := ev.Response.ID
+				if done == "" {
+					done = c.curID
+				}
 				wasDropped := done != "" && done == c.dropID
-				if done == "" || done == c.curID {
+				current := done == c.curID
+				if current {
 					c.curID = ""
 				}
 				if wasDropped {
 					c.dropID = ""
 				}
 				c.smu.Unlock()
+				if !current {
+					continue // a late cancellation must not end the replacement reply
+				}
 				rs = nil
 				if !wasDropped && cb.OnReplyDone != nil {
 					cb.OnReplyDone(transcript)
@@ -399,18 +407,18 @@ func (c *Conn) Serve(ctx context.Context, cb ServeEvents) error {
 }
 
 // dropped reports whether a response-scoped event belongs to a response
-// cancelled by a local barge-in. An untagged event (no response_id) is
+// cancelled or superseded by a newer reply. An untagged event (no response_id) is
 // attributed to the currently-streaming response.
 func (c *Conn) dropped(responseID string) bool {
 	c.smu.Lock()
 	defer c.smu.Unlock()
-	if c.dropID == "" {
-		return false
+	if responseID != "" && responseID != c.curID {
+		return true
 	}
-	if responseID != "" {
-		return responseID == c.dropID
+	if responseID == "" {
+		responseID = c.curID
 	}
-	return c.curID == c.dropID
+	return c.dropID != "" && responseID == c.dropID
 }
 
 // SeedItem injects one prior-history message into a fresh connection's
@@ -509,6 +517,11 @@ func (c *Conn) InjectText(text string) error {
 // onTranscript fires once with the full reply text. Returns the transcript.
 func (c *Conn) Turn(ctx context.Context, text string, pcmF32 []byte,
 	onPCM func([]float32), onTranscript func(string)) (string, error) {
+	c.manual.Lock()
+	defer c.manual.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	c.drainStale()
 
 	if len(pcmF32) >= 8 {
@@ -552,6 +565,11 @@ func (c *Conn) Turn(ctx context.Context, text string, pcmF32 []byte,
 // response.create carrying the read-verbatim instructions override.
 func (c *Conn) SpeakVerbatimTurn(ctx context.Context, text string,
 	onPCM func([]float32), onTranscript func(string)) (string, error) {
+	c.manual.Lock()
+	defer c.manual.Unlock()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	c.drainStale()
 	if err := c.SeedItem("user", greetSeedPlaceholder); err != nil {
 		return "", err

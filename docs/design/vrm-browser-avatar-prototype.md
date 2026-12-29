@@ -1,20 +1,20 @@
-# Browser VRM avatar · milestone 1
+# Browser VRM avatar
 
-**Decision.** A browser can parse a rig, render it and animate its mouth from
-local audio without an avatar worker. The next experiment is to get a real
-reply through WebRTC with an empty avatar pool. Stop and reassess if that
-fails before investing in assets, publishing or more realistic speech.
+**Milestone 1** established local browser rendering and audio-driven mouth
+movement. [Milestone 2](#milestone-2-replies) adds an opt-in WebRTC reply
+path that works with an empty avatar worker pool. The default visitor path
+continues to use a 2D worker.
 
-本阶段只验证浏览器本地渲染和音频驱动口型。演示不需要数字人服务端 GPU。
-真实会话的无 worker 音频链路、中文口型质量和十路并发仍待验证。
+第一阶段验证了本地渲染和音频驱动口型。第二阶段通过显式配置的频道，在数字人
+工作池为空时验证了合成音频的 WebRTC 回复。中文口型质量和真机端到端延迟仍待验证。
 
-## Boundary and signal path
+## Milestone 1 · local rendering
 
 `web/vrm-demo/` is a static sibling of the visitor, admin and SDK trees.
 See `web/vrm-demo/README.md` for the launch command and manual checks.
 The default static root in `app/app.go` is `web/user`. Keeping the experiment
 outside it avoids a Go route, a visitor-page change and an SDK rebuild.
-The page makes no offer, sends no media and starts no inference services.
+In local mode the page makes no offer, sends no media and starts no inference services.
 Only static files and pinned modules are fetched. Rendering uses the visitor's
 WebGL 2 device, which may fall back to software.
 
@@ -52,9 +52,9 @@ Background noise, consonants and differences between speakers can produce
 incorrect shapes. The meters show commanded weights. A binary expression or
 a poorly bound model can move differently.
 
-## Where a worker-free reply would fit
+## The existing 2D reply path
 
-The current [voice turn](/guide/architecture) has two dependencies that a
+The default 2D [voice turn](/guide/architecture) has two dependencies that a
 browser-only change cannot remove.
 
 1. `web/user/channel.html` and `web/sdk/src/mynah.js` negotiate audio, video and
@@ -63,7 +63,7 @@ browser-only change cannot remove.
    `internal/signaling/server.go`. Both paths reach `Manager.create` in
    `internal/session/session.go`. It calls
    `acquireWorker` and opens `AvatarEngine.Session` before answering. An empty
-   dynamic pool can boot, but offers fail with 503. Local idle replay still
+   dynamic pool can boot, but worker-backed offers fail with 503. Local idle replay still
    reserves a worker.
 2. Local `Speak` / `Chat`, Qwen and Pipecat paths in `session.go`, `qwen.go`
    and `cloudvad.go` feed 16 kHz mono float32 PCM to the bidirectional stream
@@ -73,27 +73,10 @@ browser-only change cannot remove.
    starts audio and video pacers with a two-party gate. The Go
    `internal/mediaenc/audio.go` pacer expects 20 ms Opus packets.
 
-For the **next** milestone, start with one explicitly configured audio session.
+The [audio-only channel](#milestone-2-replies) keeps the existing
+visitor admission checks and branches before worker acquisition.
 
-- Select the browser renderer from trusted session configuration **before**
-  worker acquisition. Keep channel authorization, reservation, release, turn
-  handling, mic uplink and DataChannel events. Omit the video transceiver and
-  video track in `internal/rtc/peer.go`, all engine RPCs, idle replay and PLI.
-- Route reply PCM to a CPU Opus encoder and an audio-only pacer with
-  `NewGate(1)` and a real silence packet. Validate the encoder against the
-  current `CGO_ENABLED=0` cored image. Start greetings on audio readiness,
-  derive speaking end from queue drain and revisit the 800 ms subtitle offset.
-  On interrupt, cancel generation, discard stale PCM and flush queued packets.
-- In `pc.ontrack`, feed the **remote reply** audio track through
-  `new MediaStream([event.track])` to the same analyser and a single playback
-  destination. Avoid duplicate playback from the current video element.
-  Keep the visitor mic separate. Clear the mouth on interruption and teardown.
-- Once a full turn works with no worker, freeze the mode in the channel
-  snapshot. Exclude those channels from avatar preload and worker demand in
-  `internal/control/quota.go` while retaining visitor concurrency caps.
-  Leave the existing video path available for 2D sessions.
-
-## Evidence and acceptance
+## Milestone 1 evidence and acceptance
 
 Headless Chromium 140 with SwiftShader rendered Pip and temporary generated
 VRM 0, VRM 1, GLB and embedded glTF fixtures. Browser checks observed changing
@@ -123,12 +106,12 @@ estimate. Mic and file inputs lack a scheduled reference.
 
 | Target | Acceptance measurement | Status |
 | --- | --- | --- |
-| Zero server avatar GPU | Run with no avatar workers. Check worker leases, RPCs and server GPU process memory through speech and interrupt. | Zero by construction for static demo. Live session unverified. |
+| Zero server avatar GPU | Run with no avatar workers. Check worker leases, RPCs and server GPU process memory through speech and interrupt. | Zero by construction for static demo. Empty-pool test below. |
 | ≥24 FPS in ≥95% of seconds, no freeze >500 ms | Count foreground frames in fixed one-second windows and record maximum frame gap in desktop Chrome and Edge on declared hardware. | Software run below target. Hardware pending. |
-| Mouth sync P95 ≤120 ms | Capture speaker output and visible mouth on one timebase. Pair annotated speech and mouth onsets, report P95 absolute offsets and missed events. | Synthetic estimate only. |
-| Interrupt ≤250 ms | From interrupt to the later of audible silence and visible closure, using the same capture. Repeat during queued speech. | 4/5 local Stop frames within 250 ms. Live barge-in pending. |
+| Mouth sync P95 ≤120 ms | Capture speaker output and visible mouth on one timebase. Pair annotated speech and mouth onsets, report P95 absolute offsets and missed events. | Software probe above target. Physical capture pending. |
+| Interrupt ≤250 ms | From interrupt to the later of audible silence and visible closure, using the same capture. Repeat during queued speech. | Variable on software rendering. Live barge-in pending. |
 | Cold visible P95 ≤5 s, model ≤8 MB | Repeat uncached loads at 20 Mbps, recording navigation to first visible model frame and transferred model bytes. | Pending hosted, cleared model. File picking bypasses transfer. |
-| 10 concurrent sessions, ≥99% connect | Repeat batches of ten through at least 100 attempts. Count connections with playable replies and verify zero avatar leases during overlap. | Pending audio branch. |
+| 10 concurrent sessions, ≥99% connect | Repeat batches of ten through at least 100 attempts. Count connections with playable replies and verify zero avatar leases during overlap. | Local test below. |
 | ≥80% rate mouth naturalness ≥4/5 | Ten raters, at least 30 Chinese utterances spanning lip closures, rounding, fast changes, digits, mixed English, long turns and interruptions. | Pending speech evaluation. |
 | ≥30% lower cost per successful session minute | Compare matched workloads including ASR, LLM, TTS, CPU, GPU and transport. | Pending. Browser rendering alone gives no cost figure. |
 
@@ -147,5 +130,150 @@ responsible for rights and consent for every model and audio file they load.
 External character sources are unverified. Before distribution, check model,
 texture and likeness rights, including browser redistribution. Defer any
 Humanoit GLB import work until upstream rights are cleared, then check facial
-bindings and material fidelity separately. Prioritize the empty-pool reply,
-desktop profiling, Chinese viseme evaluation and concurrency test first.
+bindings and material fidelity separately. Desktop profiling and Chinese viseme
+evaluation remain open.
+
+<a id="milestone-2-replies"></a>
+
+## Milestone 2 · worker-free WebRTC replies
+
+### Channel boundary
+
+Use the authenticated `POST /api/v1/channels` API with `"audio_only": true`.
+The published JSON snapshot and versioned client bundle freeze the mode.
+Republish preserves it. Switch modes with a fresh offer to a different
+channel. Omitted or false, including all old snapshots, uses a 2D worker.
+Raw `/offer` also requires a worker. Visitor JSON, SDP, the global avatar
+and pool availability cannot opt a call in.
+
+Audio-only channels have no worker avatar and consume no pool or engine
+quota. The console excludes them from worker totals, swaps and preload.
+Channel access checks, per-IP limits and transactional `max_concurrent`
+reservation and release still apply. Use a database and a dynamic
+`--worker-pool` range for empty-pool startup. Static workers still wait for
+health. Speech needs a configured TTS or realtime provider. Chat and mic
+input retain their LLM and ASR dependencies as applicable.
+
+`Manager.create` branches before avatar resolution and worker acquisition.
+Only the worker path opens the engine stream, configures idle clips and
+actions, handles keyframes and starts `recvLoop`. Both paths share the
+brain, turn handling, mic and session teardown. Audio-only offers must
+receive Opus on one audio section, with optional WebRTC data and no video.
+The pacer starts once on connection. A greeting waits for the DataChannel
+to open if offered, so the first subtitle can reach it. A client that
+never opens its offered channel will miss the greeting. With audio alone,
+the greeting starts on connection. Worker greetings still wait for Ready.
+
+### Reply audio and cancellation
+
+Local Speak, sentence-streamed Chat, manual Qwen and cloud Qwen/Pipecat
+share one PCM handoff. Workers still receive sequenced little-endian
+float32 AudioChunks. On the audio-only path, cored clips and quantizes
+16 kHz mono PCM to signed 16-bit samples. It assembles 320-sample frames
+across arbitrary chunks, zero-pads the final partial frame and uses
+[Pion Opus v0.2.0](https://pkg.go.dev/github.com/pion/opus@v0.2.0#Encoder.EncodeSILK)
+for pure-Go wideband SILK. This works with `CGO_ENABLED=0`. Retain the
+[MIT notice](https://github.com/pion/opus/blob/v0.2.0/LICENSE) when
+redistributing. This encoder lacks a SILK bitrate-control loop.
+
+The single audio pacer uses `NewGate(1)` and sends one 20 ms packet per
+tick, advancing the 48 kHz RTP clock by 960. Startup, idle and underruns
+use a fixed Opus silence packet. Each reply owns its cancellation context,
+codec, partial frame and queue of up to 400 packets (8 seconds). A full
+queue blocks the producer until space or cancellation. A long cloud burst
+can delay VAD events on the same read loop.
+
+The turn is interruptible during generation. First PCM signals speech
+start. Normal speech and subtitle end follow producer completion and
+queue drain. Underruns leave the turn active. Replacement, interrupt or
+VAD barge-in cancels the old context and detaches its queue. Late PCM
+and scheduled subtitles cannot enter the replacement queue. Explicit
+interrupt also signals the cloud provider when applicable. Subtitles use
+the estimated audio timeline without the worker's 800 ms offset.
+
+The [lab](../../web/vrm-demo/README.md#live-replies) offers receive-only
+audio and ordered chat data to `/channel/offer`. A muted audio element
+keeps Chromium decoding. Only the remote track feeds the analyser and
+one audible Web Audio destination. Interrupt disables the track,
+disconnects the source and resets mouth weights. Ordered interruption
+events gate reconnection on the next speech start. Stop detaches both
+sinks. Local microphone testing remains separate. The production video
+visitor and SDK are unchanged.
+
+### Local evidence · 2026-12-29
+
+- **Build and tests.** Go 1.26.12 on Linux/amd64 built all packages with
+  default settings and with cgo disabled. Vet and race tests passed both
+  on the eight changed packages and across the repository. All 16 Node
+  tests passed. Coverage includes
+  incompatible offers, legacy worker PCM and teardown, short frames,
+  silence, backpressure, delayed cloud events and browser interruption.
+- **Empty pool.** Ten batches of ten Go loopback visitors completed
+  **100/100** calls. Each batch shared one manager, reached ten live sessions
+  and had zero workers. Each visitor decoded a greeting, interrupted queued
+  audio during an open HTTP TTS stream, checked cancellation, decoded a
+  subsequent Chat reply and released its slot once. The test uses Pion
+  peers, synthetic PCM and a stub LLM. It bypasses database admission.
+- **Admission and playback.** A separate temporary harness ran the cgo-free
+  `cored` binary with an empty dynamic pool, disposable PGlite with pgvector,
+  a synthetic HTTP speech service and Chromium 140 on SwiftShader. The
+  authenticated publish, greeting, interruption, replay, Stop and reconnect
+  worked. The cap of one rejected a second offer with HTTP 429 and the
+  ledger cleared after Stop and a switch to local audio. The browser
+  reported one receive-only Opus track, 340 packets and zero reported lost
+  in the final run. An earlier single-connection database probe was
+  inconclusive at release. Both releases passed on retry and with the
+  emulator configured for eight connections using default pgx settings.
+  Separate handler checks covered authorization, token, domain, IP,
+  quota, republish, release after an invalid offer and 503 for raw and
+  legacy offers with a visitor-supplied flag.
+- **Database caveat.** Forcing pgx `default_query_exec_mode=exec` in the
+  emulator caused even a legacy publish to return HTTP 409 (invalid JSON,
+  SQLSTATE 22P02). The same probe reproduced this on `main` at `161e8d2`.
+- **Encoding cost.** On four virtual CPUs reporting AMD EPYC 9D25, five
+  two-second runs with a 500 Hz tone took 238–253 µs per 20 ms frame
+  (median 246 µs, about 86.7 kB allocated and 117 allocations per frame).
+  At 50 packets/s this extrapolates to 12.3 ms of encoding work per
+  speech second, or about 123 ms/s and 43 MB/s of allocations for ten
+  continuously speaking streams. This is single-stream benchmark time.
+  It excludes pacing, WebRTC, inference and contention.
+
+Repeat the media and concurrency checks from the repository root.
+
+```sh
+CGO_ENABLED=0 go test -run '^TestAudioOnlyEmptyPool$' -parallel=10 -count=10 -v ./internal/session
+CGO_ENABLED=0 go test -run '^$' -bench '^BenchmarkReplyEncode20ms$' -benchmem -benchtime=2s -count=5 ./internal/mediaenc
+node --test web/vrm-demo/*.test.mjs
+```
+
+### Mouth timing and limits
+
+The server's 20 ms packet clock and receive jitter buffer affect the
+same decoded stream used for playback and animation. For a sustained
+full-opening step at 48 kHz, budget one 1,024-sample window (21.3 ms),
+the 32 ms exponential attack to 25% opening (−32 ln 0.75 ≈ 9.2 ms) and
+one render interval (16.7 ms at 60 FPS, 41.7 ms at 24 FPS). This gives
+**about 47 or 72 ms** from available browser audio to a commanded pose.
+It assumes steady rendering and strong input. It excludes speaker,
+display and scheduling delays and cannot predict P95.
+
+In the Chromium run above, a temporary probe sampled a 512-sample Web
+Audio window and Pip's post-render mouth meter at nominal 10 ms intervals
+(860 × 810, software rendering, 8 FPS at the final stats sample).
+Across seven starts, the first ≥25% opening followed the first RMS >0.05
+by 380, 29, 75, 205, 15, 22 and 278 ms. **Nearest-rank P95 was 380 ms,
+above 120 ms.** Earlier seven-start runs ranged from 136 to 861 ms at
+P95. Five interrupts during long tones took 1–29 ms from click to observed
+RMS <0.01 and 129, 9, 121, 109 and 121 ms to the closed meter. No sample
+exceeded 0.01 RMS from 100 ms after interrupt through the end of each
+observation. A separate five-trial loopback run using a direct manager
+harness included a 511 ms closure. Polling and frame stalls affect both
+measurements.
+
+**Still open.** Capture audible speech and visible mouth on a single
+timebase on target hardware, including VAD and queued interruptions.
+Neither the ≤120 ms sync nor the ≤250 ms interrupt target is established.
+Real Chinese speech, live Qwen/Pipecat and mic input, WAN behavior,
+server GPU telemetry and ten-browser capacity remain unverified. Compare
+CPU seconds per speech second, RSS, packet gaps, underruns and cost at
+idle, one and ten calls against the worker path with matched providers.

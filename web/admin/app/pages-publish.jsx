@@ -28,23 +28,24 @@ function linesToList(s) {
 
 /* 并发总额：total = worker 数（旧后端无 /workers 端点 → total 0 = 不启用配额）；
    used = 其他在线频道的并发上限之和（excludeId = 正在编辑的频道自身）。 */
-function useConcurrencyQuota(excludeId) {
+function useConcurrencyQuota(excludeId, audioOnly) {
   const [quota, setQuota] = React.useState(null);
   React.useEffect(() => {
+    if (audioOnly) return;
     Promise.all([PL.workers().catch(() => []), PL.channelList().catch(() => [])])
       .then(([wk, chs]) => {
-        const used = (chs || []).filter((c) => c.enabled && c.id !== excludeId)
+        const used = (chs || []).filter((c) => c.enabled && !c.audio_only && c.id !== excludeId)
           .reduce((sum, c) => sum + (c.max_concurrent || 0), 0);
         setQuota({ total: (wk || []).length, used: used });
       });
-  }, [excludeId]);
+  }, [excludeId, audioOnly]);
   return quota;
 }
 
 /* 访问控制字段（发布/编辑共用）。quota = {total, used}：并发总额分配制 ——
    总额 = 数字人引擎池 worker 数，各在线频道的并发上限之和不能超过总额。 */
-function AccessFields({ mode, setMode, domains, setDomains, cidrs, setCidrs, maxc, setMaxc, quota }) {
-  const hasQuota = quota && quota.total > 0;
+function AccessFields({ mode, setMode, domains, setDomains, cidrs, setCidrs, maxc, setMaxc, quota, audioOnly }) {
+  const hasQuota = !audioOnly && quota && quota.total > 0;
   const remain = hasQuota ? Math.max(0, quota.total - quota.used) : 0;
   const over = hasQuota && (parseInt(maxc, 10) || 1) > remain;
   return (
@@ -61,7 +62,7 @@ function AccessFields({ mode, setMode, domains, setDomains, cidrs, setCidrs, max
       <Field label={t("IP 白名单")} help={t("限制访客 IP 段，CIDR 一行一个（如 10.0.0.0/8）；留空=不限")}>
         <textarea className="input" rows={2} value={cidrs} onChange={(e) => setCidrs(e.target.value)} placeholder={"10.0.0.0/8\n192.168.1.0/24"} />
       </Field>
-      <Field label={t("并发上限")} help={hasQuota
+      <Field label={t("并发上限")} help={audioOnly ? undefined : hasQuota
         ? t("从 worker 总额中分配：共 {0} 个 worker，其他在线频道已占用 {1}，本频道最多可设 {2}。下线频道会释放其占用", quota.total, quota.used, remain)
         : t("同时在线会话数上限，超出拒绝接入。真实并行能力 = 数字人引擎池的 worker 数（见仪表盘）")}>
         <div className="row" style={{ gap: 10, alignItems: "center" }}>
@@ -117,7 +118,7 @@ function warnNoIdle(list, avatarId, toast) {
 
 /* 数字人字段：音色（写入冻结快照）+ 形象（企业版占位）。发布/编辑共用。
    brainMode="qwen" 时音色是 Qwen 云端音色 id（本地音色列表不适用，改为文本输入）。 */
-function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAvatarId, avatarList }) {
+function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAvatarId, avatarList, audioOnly }) {
   return (
     <React.Fragment>
       {brainMode === "qwen" ? (
@@ -135,7 +136,7 @@ function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAv
           </select>
         </Field>
       )}
-      <Field label={t("数字人形象")}
+      {!audioOnly && <Field label={t("数字人形象")}
         help={t("发布后这张脸就固定了，不随「配置中心」的全局形象切换而变。烘焙形象只能由对应引擎渲染，绑定后该频道只会派发到跑着该引擎的 worker。")}>
         <select className="select" style={{ maxWidth: 360 }} value={avatarId || ""}
           onChange={(e) => setAvatarId(e.target.value)}>
@@ -146,7 +147,7 @@ function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAv
             </option>
           ))}
         </select>
-      </Field>
+      </Field>}
     </React.Fragment>
   );
 }
@@ -215,7 +216,7 @@ function PublishModal({ onClose, onSaved }) {
       });
       // 预热绑定的形象：加载一个烘焙约 15 秒，而 worker 要加载完才报 Ready，
       // 不预热的话第一个访客会对着黑屏干等。这里由管理员承担这段等待。
-      if (avatarId) {
+      if (!saved.audio_only && avatarId) {
         try {
           const pre = await PL.avatarPreload(avatarId);
           if (pre && pre.warning) toast.warn(t(pre.warning));
@@ -271,10 +272,11 @@ function ChannelSettingsModal({ ch, onClose, onSaved }) {
   const [avatarId, setAvatarId] = React.useState(ch.avatar || "");
   const [avatarList, setAvatarList] = React.useState([]);
   React.useEffect(() => {
+    if (ch.audio_only) return;
     let alive = true;
     PL.avatars().then((l) => { if (alive) setAvatarList(l || []); }).catch(() => {});
     return () => { alive = false; };
-  }, []);
+  }, [ch.audio_only]);
   const [mode, setMode] = React.useState(ch.access_mode);
   const [domains, setDomains] = React.useState((ch.domains || []).join("\n"));
   const [cidrs, setCidrs] = React.useState((ch.cidrs || []).join("\n"));
@@ -290,7 +292,7 @@ function ChannelSettingsModal({ ch, onClose, onSaved }) {
   const [voice, setVoice] = React.useState(ch.voice || ""); // 频道当前快照音色
   const [busy, setBusy] = React.useState(false);
   const [error, setError] = React.useState(null);
-  const quota = useConcurrencyQuota(ch.id);
+  const quota = useConcurrencyQuota(ch.id, ch.audio_only);
   const toast = useToast();
 
   React.useEffect(() => { PL.ttsVoices().then(setVoices).catch(() => {}); }, []);
@@ -310,7 +312,7 @@ function ChannelSettingsModal({ ch, onClose, onSaved }) {
       });
       // Warm the newly bound avatar so the next visitor doesn't pay the ~15s
       // load. Non-blocking for the save itself: the binding is already stored.
-      if (avatarId) {
+      if (!ch.audio_only && avatarId) {
         try {
           const pre = await PL.avatarPreload(avatarId);
           if (pre && pre.warning) toast.warn(t(pre.warning));
@@ -338,9 +340,9 @@ function ChannelSettingsModal({ ch, onClose, onSaved }) {
         <input className="input" value={name} autoFocus onChange={(e) => { setName(e.target.value); setError(null); }} />
       </Field>
       <div className="divider-label">{t("数字人")}</div>
-      <AvatarVoiceFields voices={voices} voice={voice} setVoice={setVoice} brainMode={ch.brain_mode || ""}
+      <AvatarVoiceFields voices={voices} voice={voice} setVoice={setVoice} brainMode={ch.brain_mode || ""} audioOnly={ch.audio_only}
         avatarId={avatarId} setAvatarId={setAvatarId} avatarList={avatarList} />
-      <AccessFields mode={mode} setMode={setMode} domains={domains} setDomains={setDomains} cidrs={cidrs} setCidrs={setCidrs} maxc={maxc} setMaxc={setMaxc} quota={quota} />
+      <AccessFields mode={mode} setMode={setMode} domains={domains} setDomains={setDomains} cidrs={cidrs} setCidrs={setCidrs} maxc={maxc} setMaxc={setMaxc} quota={quota} audioOnly={ch.audio_only} />
       <div className="divider-label">{t("访客页展示")}</div>
       <DisplayFields desc={desc} setDesc={setDesc} suggestions={suggestions} setSuggestions={setSuggestions} brand={brand} setBrand={setBrand} logo={logo} setLogo={setLogo} bg={bg} setBg={setBg} theme={theme} setTheme={setTheme} avatar={avatar} setAvatar={setAvatar} />
       <div className="muted small">{t("改音色即时生效（版本 +1，新接入访客生效）；如需更新人设/知识库，请在频道行点「重新发布」以冻结最新配置。")}</div>
@@ -391,7 +393,7 @@ function SwapModal({ target, msg, channels, quota, busy, onSwap, onClose }) {
   // Only channels whose workers the target can actually use: same engine when
   // the target is engine-bound (a MuseTalk channel going offline frees nothing
   // a FlashHead channel can run on), any online channel when it is unbound.
-  const cands = (channels || []).filter((c) => c.enabled && c.id !== target.id &&
+  const cands = (channels || []).filter((c) => c.enabled && !c.audio_only && c.id !== target.id &&
     (!target.engine || !c.engine || c.engine === target.engine)).sort((a, b) => a.id - b.id);
   return (
     <Modal title={t("并发已满，换位上线")} onClose={busy ? null : onClose} width={640}
@@ -468,7 +470,7 @@ function PublishPage({ navigate }) {
     } catch (e) {
       // Quota full: the engine's workers are all allocated to other online
       // channels. Offer to swap one out instead of leaving a bare error.
-      if (v && e.status === 409) setSwap({ ch, msg: e.msgRaw || PL.errText(e) });
+      if (v && !ch.audio_only && e.status === 409) setSwap({ ch, msg: e.msgRaw || PL.errText(e) });
       else toast.error(PL.errText(e), e.msgRaw);
     }
     setToggling((x) => ({ ...x, [ch.id]: false }));

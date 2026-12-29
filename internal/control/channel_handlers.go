@@ -71,6 +71,7 @@ type channelRow struct {
 	Active        int      `json:"active"`               // live ledger count
 	Voice         string   `json:"voice,omitempty"`      // frozen effective voice (qwen cloud voice in qwen-brain snapshots)
 	BrainMode     string   `json:"brain_mode,omitempty"` // frozen brain mode; "" = pre-brain snapshot (inherits live)
+	AudioOnly     bool     `json:"audio_only,omitempty"`
 	// Avatar is the frozen avatar id and Engine the worker engine its sessions
 	// will demand (see engineForChannel) — what the console needs to show the
 	// per-engine concurrency quota and to offer a like-for-like swap when a
@@ -132,7 +133,7 @@ const channelInsertCols = `id, slug, name, version, enabled, access_mode, access
 	description, suggested_questions, brand_name, brand_logo, bg_image, theme_color, avatar_preview,
 	0, created_at, updated_at`
 
-func scanChannelRow(row pgx.Row) (channelRow, error) {
+func (s *Server) scanChannelRow(row pgx.Row) (channelRow, error) {
 	var c channelRow
 	var domainsRaw, cidrsRaw, suggestionsRaw, cfgRaw []byte
 	err := row.Scan(&c.ID, &c.Slug, &c.Name, &c.Version, &c.Enabled, &c.AccessMode,
@@ -145,19 +146,21 @@ func scanChannelRow(row pgx.Row) (channelRow, error) {
 	c.Domains = jsonStrs(domainsRaw)
 	c.CIDRs = jsonStrs(cidrsRaw)
 	c.SuggestedQuestions = jsonStrs(suggestionsRaw)
-	c.Voice, c.BrainMode = snapshotVoice(cfgRaw)
-	c.Avatar = snapshotAvatar(cfgRaw)
+	s.setSnapshotFields(&c, cfgRaw)
 	return c, nil
 }
 
-// snapshotAvatar is the avatar id frozen into a channel's config snapshot.
-func snapshotAvatar(cfgRaw []byte) string {
-	var m map[string]any
-	if json.Unmarshal(cfgRaw, &m) != nil {
-		return ""
+func (s *Server) setSnapshotFields(c *channelRow, raw []byte) {
+	var snap channel.Snapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return
 	}
-	a, _ := m["avatar"].(string)
-	return a
+	c.Voice, c.BrainMode = effectiveVoice(snap), snap.Brain.Mode
+	c.AudioOnly = snap.AudioOnly
+	if !snap.AudioOnly {
+		c.Avatar = snap.Avatar
+		c.Engine = s.engineForChannel(c.Avatar)
+	}
 }
 
 func jsonStrs(raw []byte) []string {
@@ -177,13 +180,12 @@ func (s *Server) handleChannelList(w http.ResponseWriter, r *http.Request) {
 	defer rows.Close()
 	out := []channelRow{}
 	for rows.Next() {
-		c, err := scanChannelRow(rows)
+		c, err := s.scanChannelRow(rows)
 		if err != nil {
 			fail(w, http.StatusInternalServerError, "scan failed")
 			return
 		}
 		c.ShareURL = s.shareURL(r, c.Slug, c.AccessMode, c.AccessToken)
-		c.Engine = s.engineForChannel(c.Avatar)
 		out = append(out, c)
 	}
 	ok(w, out)
@@ -213,19 +215,17 @@ func (s *Server) handleChannelGet(w http.ResponseWriter, r *http.Request) {
 	}
 	c.Domains, c.CIDRs = jsonStrs(domainsRaw), jsonStrs(cidrsRaw)
 	c.SuggestedQuestions = jsonStrs(suggestionsRaw)
-	c.Voice, c.BrainMode = snapshotVoice(cfgRaw)
-	c.Avatar = snapshotAvatar(cfgRaw)
-	c.Engine = s.engineForChannel(c.Avatar)
+	s.setSnapshotFields(&c, cfgRaw)
 	c.ShareURL = s.shareURL(r, c.Slug, c.AccessMode, c.AccessToken)
 	ok(w, map[string]any{"channel": c, "snapshot": snapshotSummary(cfgRaw)})
 }
 
-// channelPublishReq is the publish/republish body. Pointers distinguish absent
-// from zero on republish (preserve existing value).
+// AudioOnly is accepted only at creation. A different mode needs a new slug.
 type channelPublishReq struct {
-	Name     string `json:"name"`
-	Slug     string `json:"slug"`
-	Greeting string `json:"greeting"`
+	Name      string `json:"name"`
+	Slug      string `json:"slug"`
+	Greeting  string `json:"greeting"`
+	AudioOnly bool   `json:"audio_only"`
 	// Avatar binds this channel to one appearance. Empty = take the live
 	// global selection at publish time.
 	Avatar        string   `json:"avatar"`
@@ -278,24 +278,21 @@ func (s *Server) handleChannelPublish(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg := s.deps.Config.Current()
-	// Avatar: the channel's own choice if given, else the live global one.
-	// Frozen here like everything else, so a later global switch cannot change
-	// a published channel's face.
-	//
-	// Resolved BEFORE the quota check because it decides which engine this
-	// channel's concurrency is drawn from — a baked avatar can only be served by
-	// musetalk workers, so the pool-wide total is not the whole budget.
-	avatar := strings.TrimSpace(req.Avatar)
-	if avatar == "" {
-		avatar = strings.TrimSpace(cfg.Avatar.Current)
-	}
-	if msg := s.checkConcurrencyQuota(r.Context(), 0, maxC, avatar); msg != "" {
-		fail(w, http.StatusConflict, msg)
-		return
+	var avatar string
+	if !req.AudioOnly {
+		// Freeze the effective appearance before charging its engine's quota.
+		avatar = strings.TrimSpace(req.Avatar)
+		if avatar == "" {
+			avatar = strings.TrimSpace(cfg.Avatar.Current)
+		}
+		if msg := s.checkConcurrencyQuota(r.Context(), 0, maxC, avatar); msg != "" {
+			fail(w, http.StatusConflict, msg)
+			return
+		}
 	}
 
 	snap := channel.Snapshot{LLM: cfg.LLM, TTS: cfg.TTS, RAG: cfg.RAG,
-		Greeting: req.Greeting, Brain: cfg.Brain, Avatar: avatar}
+		Greeting: req.Greeting, Brain: cfg.Brain, Avatar: avatar, AudioOnly: req.AudioOnly}
 	if req.Voice != "" {
 		if snap.Brain.Mode == "qwen" {
 			// qwen brain: the cloud voice is what visitors hear; the local
@@ -335,6 +332,7 @@ func (s *Server) handleChannelPublish(w http.ResponseWriter, r *http.Request) {
 	c.Domains, c.CIDRs = jsonStrs(domainsRaw), jsonStrs(cidrsRaw)
 	c.SuggestedQuestions = jsonStrs(suggestionsRaw)
 	c.Voice, c.BrainMode = effectiveVoice(snap), snap.Brain.Mode // echo the frozen voice (INSERT RETURNING omits config)
+	c.AudioOnly = snap.AudioOnly
 	c.ShareURL = s.shareURL(r, c.Slug, c.AccessMode, c.AccessToken)
 	ok(w, c)
 }
@@ -389,11 +387,11 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 	// max_concurrent, or re-enabling a channel (its quota was released while
 	// disabled and must fit again).
 	if req.MaxConcurrent != nil || (req.Enabled != nil && *req.Enabled) {
-		var curEnabled bool
+		var curEnabled, audioOnly bool
 		var curMaxC int
 		err := s.deps.DB.Pool.QueryRow(r.Context(),
-			`SELECT enabled, max_concurrent FROM channels WHERE id = $1`, id).
-			Scan(&curEnabled, &curMaxC)
+			`SELECT enabled, max_concurrent, `+audioOnlySQL+` FROM channels WHERE id = $1`, id).
+			Scan(&curEnabled, &curMaxC, &audioOnly)
 		if err == pgx.ErrNoRows {
 			fail(w, http.StatusNotFound, "channel not found")
 			return
@@ -410,7 +408,7 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 			// always allowed — otherwise a legacy over-allocated state would
 			// block every settings save, including the one that fixes it.
 			tightening := curEnabled && newEnabled && newMaxC <= curMaxC
-			if newEnabled && !tightening {
+			if !audioOnly && newEnabled && !tightening {
 				if msg := s.checkConcurrencyQuota(r.Context(), id, newMaxC, ""); msg != "" {
 					fail(w, http.StatusConflict, msg)
 					return
@@ -524,14 +522,19 @@ func (s *Server) handleChannelRepublish(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var old channel.Snapshot
-	_ = json.Unmarshal(oldRaw, &old)
+	if err := json.Unmarshal(oldRaw, &old); err != nil {
+		fail(w, http.StatusInternalServerError, "invalid channel snapshot")
+		return
+	}
 	greeting := old.Greeting
 	if req.Greeting != nil {
 		greeting = *req.Greeting
 	}
 	cfg := s.deps.Config.Current()
 	avatar := strings.TrimSpace(old.Avatar)
-	if req.Avatar != nil {
+	if old.AudioOnly {
+		avatar = ""
+	} else if req.Avatar != nil {
 		avatar = strings.TrimSpace(*req.Avatar)
 	}
 	// Re-check the quota when the avatar moves. Republish is the one path that can
@@ -541,7 +544,7 @@ func (s *Server) handleChannelRepublish(w http.ResponseWriter, r *http.Request) 
 	// flashhead worker, which publish/edit would have refused with a 409. Same
 	// fail-open contract as those two — the quota protects against
 	// over-promising, it is not access control.
-	if avatar != strings.TrimSpace(old.Avatar) {
+	if !old.AudioOnly && avatar != strings.TrimSpace(old.Avatar) {
 		var maxC int
 		if err := s.deps.DB.Pool.QueryRow(r.Context(),
 			`SELECT max_concurrent FROM channels WHERE id = $1`, id).Scan(&maxC); err == nil {
@@ -554,7 +557,7 @@ func (s *Server) handleChannelRepublish(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 	snap := channel.Snapshot{LLM: cfg.LLM, TTS: cfg.TTS, RAG: cfg.RAG,
-		Greeting: greeting, Brain: cfg.Brain, Avatar: avatar}
+		Greeting: greeting, Brain: cfg.Brain, Avatar: avatar, AudioOnly: old.AudioOnly}
 	cfgJSON, _ := json.Marshal(snap)
 
 	var version int
@@ -630,12 +633,11 @@ func snapshotSummary(raw []byte) map[string]any {
 		"rag_enabled":   snap.RAG.Enabled,
 		"greeting":      snap.Greeting,
 		"avatar":        snap.Avatar,
+		"audio_only":    snap.AudioOnly,
 		"brain_mode":    snap.Brain.Mode, // "" on pre-brain snapshots (= inherit live)
 	}
 }
 
-// snapshotVoice extracts just the frozen TTS voice from a snapshot, for the
-// channel list/detail summary (and to detect no-op voice patches).
 // effectiveVoice is the voice a visitor of this snapshot actually hears: the
 // qwen cloud voice when the frozen brain is qwen, the local TTS voice otherwise.
 func effectiveVoice(snap channel.Snapshot) string {
@@ -643,14 +645,6 @@ func effectiveVoice(snap channel.Snapshot) string {
 		return snap.Brain.Voice
 	}
 	return snap.TTS.Voice
-}
-
-func snapshotVoice(raw []byte) (voice, brainMode string) {
-	var snap channel.Snapshot
-	if err := json.Unmarshal(raw, &snap); err != nil {
-		return "", ""
-	}
-	return effectiveVoice(snap), snap.Brain.Mode
 }
 
 func normalizeAccess(mode string) (resolvedMode, token, failMsg string) {

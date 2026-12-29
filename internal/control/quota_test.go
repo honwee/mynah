@@ -3,11 +3,14 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
 
 	"mynah/internal/avatarcatalog"
+	"mynah/internal/channel"
 	"mynah/internal/config"
 )
 
@@ -177,5 +180,42 @@ func TestEngineForChannelFallsBackToGlobalAvatar(t *testing.T) {
 	// No config manager at all (flag-less embedding) must not panic.
 	if got := (&Server{}).engineForChannel(""); got != "" {
 		t.Errorf("engineForChannel with no config = %q, want empty", got)
+	}
+}
+
+func TestAudioOnlyChannelSkipsWorkerEngine(t *testing.T) {
+	mgr, err := config.NewManager(t.Context(), nil, map[string]json.RawMessage{
+		"avatar": json.RawMessage(`{"current":"f"}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{deps: Deps{Config: mgr}}
+	for _, tc := range []struct {
+		raw       string
+		audioOnly bool
+		engine    string
+	}{
+		{`{}`, false, "flashhead"},
+		{`{"audio_only":false}`, false, "flashhead"},
+		{`{"audio_only":true}`, true, ""},
+		{`{"audio_only":true,"avatar":"f"}`, true, ""},
+	} {
+		var row channelRow
+		s.setSnapshotFields(&row, []byte(tc.raw))
+		if row.AudioOnly != tc.audioOnly || row.Avatar != "" || row.Engine != tc.engine {
+			t.Errorf("%s: audio_only=%v avatar=%q engine=%q", tc.raw, row.AudioOnly, row.Avatar, row.Engine)
+		}
+	}
+}
+
+func TestAudioOnlyPublishRequiresAdmin(t *testing.T) {
+	s := New(Deps{Config: &config.Manager{}, Channels: &channel.Registry{}})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/channels",
+		strings.NewReader(`{"name":"lab","slug":"lab","audio_only":true}`))
+	rec := httptest.NewRecorder()
+	s.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("publish without admin credentials returned %d", rec.Code)
 	}
 }

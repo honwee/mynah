@@ -9,14 +9,11 @@ package session
 
 import (
 	"context"
-	"encoding/binary"
 	"log"
-	"math"
 	"strings"
 	"sync"
 	"time"
 
-	pb "mynah/gen/go/proto/avatarengine/v1"
 	"mynah/internal/llm"
 	"mynah/internal/pipecatrt"
 	"mynah/internal/qwenrt"
@@ -161,71 +158,27 @@ func (s *Session) qwenClose() {
 // submits it. Push-to-talk sessions have no Serve loop, so they run the full
 // turn here, mirroring qwenChat's bookkeeping.
 func (s *Session) qwenSpeak(text string) {
-	conn, err := s.qwenConn()
-	if err != nil {
-		log.Printf("[session %s] qwen dial (speak): %v", s.ID, err)
-		return
-	}
-	log.Printf("[turn %s] qwen speak: %q", s.ID, text)
-
 	if s.cloudVADMode() {
-		if err := conn.SpeakVerbatim(text); err != nil {
+		conn, err := s.qwenConn()
+		if err == nil {
+			err = conn.SpeakVerbatim(text)
+		}
+		if err != nil {
 			log.Printf("[session %s] qwen speak: %v", s.ID, err)
 		}
 		return
 	}
 
-	s.turnMu.Lock()
-	if s.turnCancel != nil {
-		s.turnCancel()
-	}
-	tctx, tcancel := context.WithCancel(s.ctx)
-	s.turnCancel = tcancel
-	s.turnMu.Unlock()
-
-	s.turnStart.Store(time.Now().UnixNano())
-	s.turnTTSSeen.Store(false)
-	s.turnSpkSeen.Store(false)
-	s.turns.Add(1)
-	s.dcEmit("start", "")
-
+	r := s.beginReply(StateThinking)
+	log.Printf("[turn %s] qwen speak: %q", s.ID, text)
 	go func() {
-		s.speaking.Store(true)
-		s.fsm.to(StateThinking, EvAgentThinking, "")
-		defer s.speaking.Store(false)
-
-		seq := uint64(0)
-		var playhead time.Time
-		subTitled := false
-		_, err := conn.SpeakVerbatimTurn(tctx, text, func(out []float32) {
-			if s.turnTTSSeen.CompareAndSwap(false, true) {
-				log.Printf("[turn %s] qwen speak first pcm +%dms", s.ID, s.sinceTurnMs())
-				s.fsm.to(StateSpeaking, EvAgentSpeechStart, "")
-			}
-			if playhead.IsZero() {
-				playhead = time.Now()
-				// The line is known up front (unlike a reply), so the subtitle
-				// can go out with playback instead of waiting for a transcript.
-				subTitled = true
-				s.scheduleDC(tctx, playhead.Add(subtitleLag), "ing", text)
-			}
-			playhead = playhead.Add(pcmDur(len(out)))
-			buf := make([]byte, len(out)*4)
-			for i, v := range out {
-				binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
-			}
-			_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Audio{
-				Audio: &pb.AudioChunk{PcmF32Le_16K: buf, Seq: seq},
-			}})
-			seq++
-		}, nil)
-		if err != nil && tctx.Err() == nil {
-			log.Printf("[session %s] qwen speak turn: %v", s.ID, err)
+		defer r.finish()
+		conn, err := s.qwenConn()
+		if err == nil && r.ctx.Err() == nil {
+			_, err = conn.SpeakVerbatimTurn(r.ctx, text, r.sentence(text), nil)
 		}
-		if !subTitled {
-			s.dcEmit("end", "")
-		} else {
-			s.scheduleDC(tctx, playhead.Add(subtitleLag), "end", "")
+		if err != nil && r.ctx.Err() == nil {
+			log.Printf("[session %s] qwen speak turn: %v", s.ID, err)
 		}
 	}()
 }
@@ -290,64 +243,34 @@ func (s *Session) qwenChat(text string, pcm []byte) {
 		}
 		return
 	}
-	s.turnMu.Lock()
-	if s.turnCancel != nil {
-		s.turnCancel()
-	}
-	tctx, tcancel := context.WithCancel(s.ctx)
-	s.turnCancel = tcancel
-	s.turnMu.Unlock()
-
-	s.turnStart.Store(time.Now().UnixNano())
-	s.turnTTSSeen.Store(false)
-	s.turnSpkSeen.Store(false)
-	s.turns.Add(1)
+	r := s.beginReply(StateThinking)
+	tctx := r.ctx
 	log.Printf("[turn %s] qwen start: %q (audio=%dB)", s.ID, text, len(pcm))
-	s.dcEmit("start", "")
 
 	go func() {
-		s.speaking.Store(true)
-		s.fsm.to(StateThinking, EvAgentThinking, "")
-		defer s.speaking.Store(false)
+		defer r.finish()
 
 		conn, err := s.qwenConn()
 		if err != nil {
 			log.Printf("[session %s] qwen dial: %v", s.ID, err)
-			s.dcEmit("end", "")
 			return
 		}
-		seq := uint64(0)
-		var playhead time.Time
 		// Knowledge base: retrieve on the user's text and seed it as a
 		// reference item before the turn. Only possible here — see
 		// qwenRAGUnavailable for why cloud-VAD sessions can't.
 		s.seedQwenRAG(tctx, conn, text)
-		reply, err := conn.Turn(tctx, text, pcm, func(out []float32) {
-			if s.turnTTSSeen.CompareAndSwap(false, true) {
-				log.Printf("[turn %s] qwen first pcm +%dms", s.ID, s.sinceTurnMs())
-				s.fsm.to(StateSpeaking, EvAgentSpeechStart, "")
-			}
-			if playhead.IsZero() {
-				playhead = time.Now()
-			}
-			playhead = playhead.Add(pcmDur(len(out)))
-			buf := make([]byte, len(out)*4)
-			for i, v := range out {
-				binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
-			}
-			_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Audio{
-				Audio: &pb.AudioChunk{PcmF32Le_16K: buf, Seq: seq},
-			}})
-			seq++
-		}, func(transcript string) {
+		if tctx.Err() != nil {
+			return
+		}
+		reply, err := conn.Turn(tctx, text, pcm, r.sentence(""), func(transcript string) {
 			// Full reply text lands near the end of the audio stream; show it as
 			// one subtitle for the remainder of playback.
-			s.dcEmit("ing", transcript)
+			s.scheduleDC(tctx, time.Now(), "ing", transcript)
 		})
 		if err != nil && tctx.Err() == nil {
 			log.Printf("[session %s] qwen turn: %v", s.ID, err)
 		}
-		if reply != "" {
+		if reply != "" && tctx.Err() == nil {
 			s.histMu.Lock()
 			s.history = append(s.history, llm.Message{Role: "user", Content: text},
 				llm.Message{Role: "assistant", Content: reply})
@@ -357,11 +280,6 @@ func (s *Session) qwenChat(text string, pcm []byte) {
 			s.histMu.Unlock()
 			log.Printf("[turn %s] qwen reply (%d chars) done +%dms",
 				s.ID, len([]rune(reply)), s.sinceTurnMs())
-		}
-		if playhead.IsZero() {
-			s.dcEmit("end", "")
-		} else {
-			s.scheduleDC(tctx, playhead.Add(subtitleLag), "end", "")
 		}
 	}()
 }
