@@ -106,6 +106,7 @@ func Main(opts Options) {
 		dbDSN           = flag.String("db", "", "Postgres DSN (e.g. postgres://user:pass@127.0.0.1:5432/mynah); enables the admin/control plane and RAG. Empty = P3 behavior")
 		adminListen     = flag.String("admin-listen", "127.0.0.1:9080", "admin API listen address (requires --db); bind 0.0.0.0:9080 to expose remotely")
 		adminWeb        = flag.String("admin-web", "", "serve a static admin-console build on the admin listener (same-origin, no CORS needed); empty = API only")
+		revokeAdminJWTs = flag.Bool("revoke-admin-tokens-on-password-change", false, "invalidate all prior admin JWTs on password change (requires fresh login for unversioned tokens and a DB read per authenticated request)")
 		allowAvatarEdit = flag.Bool("allow-channel-avatar-edit", false, "allow the admin API to change a channel's avatar without republishing its frozen config")
 		dockerSocket    = flag.String("docker-socket", "/var/run/docker.sock", "Docker Engine API socket used for console start/stop of the local components (TTS/ASR/avatar workers). Empty = service control disabled. NOTE: the socket is root-equivalent on the host; cored only ever touches its own allowlisted container names")
 		mtModelsDir     = flag.String("musetalk-models-dir", "", "MuseTalk weights dir on the HOST (console engine-switch only; scaling an existing pool clones a live worker instead)")
@@ -765,7 +766,9 @@ func Main(opts Options) {
 
 	// Admin/control plane on its own listener, network-isolated from visitors.
 	if db != nil {
-		authProvider, err := auth.New(context.Background(), db)
+		authProvider, err := auth.NewWithOptions(context.Background(), db, auth.Options{
+			RevokeTokensOnPasswordChange: *revokeAdminJWTs,
+		})
 		if err != nil {
 			log.Fatalf("auth: %v", err)
 		}

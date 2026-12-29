@@ -109,7 +109,11 @@ go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_UR
   --stun= --ice-tcp 127.0.0.1:8444
 ```
 
-另开终端，调用 `127.0.0.1:9080` 上的[管理 API](/api/admin-api)。首次启动时，用 cored 日志中仅显示一次的初始密码登录 `admin`，通过 `POST /api/v1/auth/password` 改密。将 `POST /api/v1/auth/login` 返回的 `data.token` 保存到 `ADMIN_TOKEN`。执行下方命令，发布仅供本机测试的公开频道。
+另开终端，调用 `127.0.0.1:9080` 上的[管理 API](/api/admin-api)。
+
+1. 通过 `POST /api/v1/auth/login` 登录 `admin`。首次启动时，使用 cored 日志中仅显示一次的初始密码。将返回的 `data.token` 保存到 `ADMIN_TOKEN`。
+2. 携带该令牌调用 `POST /api/v1/auth/password` 修改初始密码。默认情况下，原令牌仍然有效。若已开启[管理员令牌撤销](#admin-tokens)，响应中会包含 `data.reauth_required: true`。此时请用新密码重新登录，并用新返回的 `data.token` 更新 `ADMIN_TOKEN`。
+3. 执行下方命令，发布仅供本机测试的公开频道。
 
 ```bash
 curl -fsS http://127.0.0.1:9080/api/v1/channels \
@@ -122,3 +126,22 @@ curl -fsS http://127.0.0.1:9080/api/v1/channels \
 `audio_only` 在创建频道时确定。普通视频频道和直接调用 `/offer` 仍需形象 worker。实验室地址使用 `/?slug=…`，受保护的频道另加 `&k=VISITOR_TOKEN`。不要把管理员凭据放入访客链接。
 
 生产 TLS、worker 访问限制、会话令牌和 MuseTalk 烘焙目录的配置见[部署](./deploy)。
+
+### 改密时撤销管理员令牌（可选） {#admin-tokens}
+
+在上面的 cored 启动命令中加上 `--revoke-admin-tokens-on-password-change` 即可开启（默认 `false`）。请在所有提供管理 API 的实例上统一设置此开关。管理员 JWT 的有效期为 24 小时。
+
+**开启后，所有不含 `ver` 的令牌立即失效，管理员需重新登录。回滚时若关闭此开关，已撤销的令牌可能恢复使用，直至原定过期时间。**
+
+| 管理员令牌或事件 | 关闭（默认） | 开启 |
+|---|---|---|
+| 升级前签发且不含 `ver` 的 JWT | 有效至过期 | 立即拒绝 |
+| 关闭期间签发的 JWT | 有效至过期 | 立即拒绝 |
+| `ver` 与账号当前版本一致 | 有效至过期 | 有效至过期 |
+| `ver` 已落后于当前版本 | 有效至过期 | 拒绝 |
+| 改密成功 | 保持登录 | 撤销该账号的全部旧令牌，包括本次请求使用的令牌 |
+| 改密失败 | 不撤销 | 不撤销 |
+| 重启 cored | 令牌有效期不变 | PostgreSQL 保留撤销状态 |
+| 验证时数据库不可用 | 验证令牌无需查库 | 拒绝访问（HTTP 503） |
+
+只有开启期间签发的 JWT 才包含账号版本号 `ver`。每次改密成功都会让版本号加一，关闭期间也一样。撤销从改密提交后的下一次鉴权起生效，已通过鉴权的请求和进行中的流不受影响。

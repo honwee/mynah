@@ -72,6 +72,7 @@ window.PLMock = (function () {
     return {
       password: "admin123",
       passwordChanged: false,
+      tokenEpoch: 0,
       expireNext: false,
       restartPending: false,
       kicked: {},
@@ -342,21 +343,27 @@ window.PLMock = (function () {
     var d = ds();
 
     // ---- auth ----
+    var revoke = !!tw().revokeOnPasswordChange;
+    var tokenPrefix = revoke ? "mock." + state.tokenEpoch + "." : "mock.";
     if (method === "POST" && path === "/auth/login") {
       if (!body || body.username !== "admin" || body.password !== state.password) return err(401, "invalid username or password");
       var mustChange = !!tw().forceChange && !state.passwordChanged;
-      return ok({ token: "mock." + Math.random().toString(36).slice(2), must_change_password: mustChange });
+      return ok({ token: tokenPrefix + Math.random().toString(36).slice(2), must_change_password: mustChange });
     }
     // 统一鉴权
-    if (state.expireNext) { state.expireNext = false; return err(401, "token expired"); }
-    if (!token || token.indexOf("mock.") !== 0) return err(401, "missing or invalid token");
+    if (!token) return err(401, "missing bearer token");
+    if (state.expireNext || token.indexOf(tokenPrefix) !== 0) {
+      state.expireNext = false;
+      return err(401, "invalid or expired token");
+    }
 
     if (method === "GET" && path === "/auth/me") return ok({ id: 1, username: "admin" });
     if (method === "POST" && path === "/auth/password") {
       if (!body || body.old_password !== state.password) return err(401, "old password incorrect");
       if (!body.new_password || body.new_password.length < 8) return err(400, "new password must be at least 8 characters");
       state.password = body.new_password; state.passwordChanged = true;
-      return ok({ updated: true });
+      state.tokenEpoch++;
+      return ok(revoke ? { changed: true, reauth_required: true } : { changed: true });
     }
 
     // ---- health ----

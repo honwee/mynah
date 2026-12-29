@@ -51,7 +51,7 @@ function LoginPage({ onLoggedIn }) {
 }
 
 /* 改密表单（强制改密页 + 顶栏修改密码弹窗 复用） */
-function PasswordForm({ onDone, onCancel, busyLabel }) {
+function PasswordForm({ onDone, onCancel }) {
   const [oldPw, setOldPw] = React.useState("");
   const [newPw, setNewPw] = React.useState("");
   const [confirmPw, setConfirmPw] = React.useState("");
@@ -69,11 +69,13 @@ function PasswordForm({ onDone, onCancel, busyLabel }) {
     if (Object.keys(errs).length) return;
     setBusy(true);
     try {
-      await PL.changePassword(oldPw, newPw);
-      toast.ok(t("密码已修改，当前登录保持有效"));
-      onDone();
+      const result = await PL.changePassword(oldPw, newPw);
+      const reauthRequired = result.reauth_required === true;
+      toast.ok(reauthRequired ? t("密码已修改，请使用新密码重新登录") : t("密码已修改，当前登录保持有效"));
+      onDone(reauthRequired);
     } catch (err) {
-      if (err.status === 401) setErrors({ old: t("当前密码不正确") });
+      if (err.oldPasswordIncorrect) setErrors({ old: t("当前密码不正确") });
+      else if (err.status === 401) return; // 令牌失效，由全局拦截处理
       else if (err.status === 400) setErrors({ next: t("新密码不符合要求"), detail: err.msgRaw });
       else if (err.network) setErrors({ form: t("无法连接管理服务，请确认 cored 正在运行") });
       else setErrors({ form: PL.errText(err) });
@@ -96,7 +98,7 @@ function PasswordForm({ onDone, onCancel, busyLabel }) {
       {errors.form ? <div className="banner danger" style={{ padding: "8px 12px" }}><Icon name="alert" size={14} />{errors.form}</div> : null}
       <div className="row" style={{ justifyContent: "flex-end", gap: 10, paddingBottom: 16 }}>
         {onCancel ? <Btn kind="ghost" type="button" onClick={onCancel}>{t("取消")}</Btn> : null}
-        <Btn kind="primary" type="submit" loading={busy}>{busyLabel || t("确认修改")}</Btn>
+        <Btn kind="primary" type="submit" loading={busy}>{t("确认修改")}</Btn>
       </div>
     </form>
   );
@@ -112,7 +114,7 @@ function ForceChangePage({ onDone }) {
           <h1>{t("请修改初始密码")}</h1>
           <p>{t("首次登录需设置新密码后才能进入控制台")}</p>
         </div>
-        <PasswordForm onDone={onDone} busyLabel={t("修改并进入控制台")} />
+        <PasswordForm onDone={onDone} />
       </div>
     </div>
   );

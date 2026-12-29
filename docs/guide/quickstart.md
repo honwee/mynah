@@ -107,7 +107,11 @@ go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_UR
   --stun= --ice-tcp 127.0.0.1:8444
 ```
 
-In a second terminal, use the [admin API](/api/admin-api) on `127.0.0.1:9080`. On first boot, sign in as `admin` with the one-time password from cored's log and change it via `POST /api/v1/auth/password`. Set `ADMIN_TOKEN` to `data.token` from `POST /api/v1/auth/login`. This command publishes a public test channel on loopback.
+In a second terminal, use the [admin API](/api/admin-api) on `127.0.0.1:9080`.
+
+1. Sign in as `admin` via `POST /api/v1/auth/login`. On first boot, use the initial password printed once in cored's log. Set `ADMIN_TOKEN` to the returned `data.token`.
+2. Change the initial password via `POST /api/v1/auth/password` using that bearer token. By default, the token stays valid. If [admin token revocation](#admin-tokens) is enabled and the response includes `data.reauth_required: true`, sign in again with the new password and replace `ADMIN_TOKEN` with the new `data.token`.
+3. Publish a public test channel on loopback.
 
 ```bash
 curl -fsS http://127.0.0.1:9080/api/v1/channels \
@@ -120,3 +124,22 @@ Open [the live lab](http://127.0.0.1:8020/?slug=avatar-lab) and click **Connect*
 `audio_only` is set at channel creation. Ordinary video channels and raw `/offer` still need an avatar worker. Use `/?slug=…` for the lab. If a channel requires a visitor token, append `&k=VISITOR_TOKEN`. Keep admin credentials out of visitor URLs.
 
 See [Deploy](./deploy) for production TLS, worker access, session tokens and MuseTalk bake directories.
+
+### Optional admin token revocation {#admin-tokens}
+
+To revoke admin JWTs on password changes, add `--revoke-admin-tokens-on-password-change` to the cored command above (default `false`). Use the same startup setting on every replica serving the admin API. Admin JWTs expire after 24 hours.
+
+**Enabling revocation forces anyone with a token that lacks `ver` to sign in again. Disabling it during rollback can make revoked tokens valid again until their original expiry.**
+
+| Admin token or event | Off (default) | On |
+|---|---|---|
+| Pre-upgrade JWT without `ver` | Valid until expiry | Rejected immediately |
+| JWT issued while off | Valid until expiry | Rejected immediately |
+| `ver` matches the account's current version | Valid until expiry | Valid until expiry |
+| Stale `ver` | Valid until expiry | Rejected |
+| Password change succeeds | Existing logins stay valid | All earlier tokens for that account are revoked, including the caller's |
+| Password change fails | No revocation | No revocation |
+| cored restarts | Tokens keep their original expiry | Revocations persist in PostgreSQL |
+| Verification database unavailable | No database lookup | Access denied (HTTP 503) |
+
+Only JWTs issued with revocation enabled carry the account's version in `ver`. Every successful password change advances that version, even while revocation is off. Revocation applies at the next authorization check after the change commits. Requests already admitted and active streams continue.

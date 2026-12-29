@@ -2,7 +2,7 @@
    Mynah 管理控制台 — API 客户端
    - 真实 fetch 调用 /api/v1（dev proxy / 同源托管均适用）
    - 启动时探测一次：不可达或响应非约定格式 → 自动切 Mock
-   - 401 全局拦截（/auth/* 除外）→ 派发 pl:unauthorized
+   - 401 全局拦截（/auth/* 仅拦截改密时的令牌失效）→ 派发 pl:unauthorized
    ============================================================ */
 window.PL = (function () {
   "use strict";
@@ -83,10 +83,17 @@ window.PL = (function () {
 
     if (payload && payload.code === 0) return payload.data;
     var msg = (payload && payload.msg) || ("HTTP " + status);
-    if (status === 401 && path.indexOf("/auth/") !== 0) {
-      try { document.dispatchEvent(new CustomEvent("pl:unauthorized")); } catch (e4) {}
+    var error = fail(status, msg);
+    if (status === 401) {
+      // /auth/password 的两类 401 使用同一错误码，只有旧密码错误留在表单内。
+      var passwordChange = path === "/auth/password";
+      if (passwordChange && msg === "old password incorrect") {
+        error.oldPasswordIncorrect = true;
+      } else if (passwordChange || path.indexOf("/auth/") !== 0) {
+        try { document.dispatchEvent(new CustomEvent("pl:unauthorized")); } catch (e4) {}
+      }
     }
-    throw fail(status, msg);
+    throw error;
   }
 
   /* 按场景把英文 msg 转成中文文案；msgRaw 放详情。文案经 window.t 做多语言 */

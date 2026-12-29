@@ -89,8 +89,9 @@ Hardening notes:
     Only load bakes from trusted sources. The maintainers still need to decide
     whether to require containment by default and how to migrate legacy assets.
 - **Initial admin password is printed to the process log** on first start and
-  the account is flagged must-change (the console forces a password change on
-  first login). Treat early logs as sensitive; rotate the password immediately.
+  the console requires a change on first login. Treat early logs as sensitive
+  and rotate the password immediately. By default, changing the password leaves
+  existing logins valid. See [Admin token revocation](#admin-token-revocation).
 - **Visitor endpoints are rate-limited per IP**. Offers and controls share
   `--visitor-rate-limit` (default 30 req/min). Polling `/is_speaking` has a
   separate limit of 300 req/min. Set `--visitor-rate-limit=0` to disable both.
@@ -98,14 +99,48 @@ Hardening notes:
   channels enforce `max_concurrent`. For a public internet deployment, put
   cored behind your own gateway/WAF and use **published channels** (token /
   allowed-domain / CIDR) rather than exposing the raw `/offer` route.
-- **JWT secret** is generated on first start and persisted in the `settings`
-  table; admin tokens expire after 24h.
 - **Uploads** (training video, voice reference, motion video) are size-capped,
   streamed to disk (never buffered in RAM), and require an explicit `consent`
   field; see `docs/compliance.md`.
 - TLS: cored self-signs `tls/cored.{crt,key}` if absent — fine for LAN
   testing, replace with real certificates for anything user-facing (mic
   capture requires a secure origin anyway).
+
+## Admin token revocation
+
+cored generates the JWT signing secret on first start and stores it in
+`settings`. Admin JWTs expire after 24 hours. To revoke them on password
+change, start cored with `--revoke-admin-tokens-on-password-change` (default
+`false`). Use the same setting on every replica serving the admin API.
+Changing it requires a restart.
+
+**Enabling revocation forces anyone with a token that lacks `ver` to sign in
+again. Disabling it during rollback can make revoked tokens valid again until
+their original expiry.**
+
+| Admin token or event | Off (default) | On |
+|---|---|---|
+| Pre-upgrade JWT without `ver` | Valid until expiry | Rejected immediately |
+| JWT issued while off | Valid until expiry | Rejected immediately |
+| `ver` matches the account's current version | Valid until expiry | Valid until expiry |
+| Stale `ver` | Valid until expiry | Rejected |
+| Password change succeeds | Existing logins stay valid | All earlier tokens for that account are revoked, including the caller's |
+| Password change fails | No revocation | No revocation |
+| cored restarts | Tokens keep their original expiry | Revocations persist in PostgreSQL |
+| Verification database unavailable | No database lookup | Access denied (HTTP 503) |
+
+Migration `0012` adds `admins.token_epoch`, initially zero. Every successful
+password change increments this counter atomically with the password update,
+even while revocation is off. This keeps older versions invalid when you
+re-enable the check.
+
+With the flag off, cored omits `ver` from new tokens. With it on, cored
+stores the counter as a decimal string in the `ver` claim. Checking the
+version adds one PostgreSQL read per authenticated request. A missing
+account or a missing, malformed or stale version returns HTTP 401.
+
+Revocation takes effect at the next authorization check after the password
+change commits. Requests already admitted and active streams continue.
 
 ## Supported versions
 

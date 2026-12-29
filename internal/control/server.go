@@ -7,11 +7,13 @@ package control
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"strings"
 
 	"mynah/core"
+	"mynah/internal/auth"
 	"mynah/internal/avatarengine"
 	"mynah/internal/channel"
 	"mynah/internal/config"
@@ -219,7 +221,12 @@ func (s *Server) private(pattern string, h http.HandlerFunc) {
 		}
 		ident, err := s.deps.Auth.Verify(r.Context(), token)
 		if err != nil {
-			fail(w, http.StatusUnauthorized, "invalid or expired token")
+			if errors.Is(err, auth.ErrVerificationUnavailable) {
+				logErr("verify token", err)
+				fail(w, http.StatusServiceUnavailable, "authentication temporarily unavailable")
+			} else {
+				fail(w, http.StatusUnauthorized, "invalid or expired token")
+			}
 			return
 		}
 		h(w, r.WithContext(withIdentity(r.Context(), ident)))
