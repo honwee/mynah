@@ -56,6 +56,33 @@ func TestResampler24kTo16k(t *testing.T) {
 	}
 }
 
+func TestResamplerSkipsInvalidPCM(t *testing.T) {
+	before := resampler{pos: 0.5, prev: 0.25, have: true, rate: 48000}
+	for _, tc := range []struct{ rate, ch, size int }{
+		{16000, 1, 0}, {24000, 1, 0},
+		{16000, 1, 1}, {24000, 1, 1},
+		{16000, 2, 2}, {24000, 2, 3},
+		{0, 1, 2}, {-1, 1, 2},
+		{24000, 0, 2}, {24000, -1, 2},
+	} {
+		r := before
+		if out := r.to16kF32(make([]byte, tc.size), tc.rate, tc.ch); len(out) != 0 || r != before {
+			t.Errorf("%+v: got %d samples, state %+v", tc, len(out), r)
+		}
+	}
+}
+
+func TestResamplerKeepsCompleteFrameBeforePartialTail(t *testing.T) {
+	// One stereo frame (0.5 and 0.25) followed by three bytes of the next.
+	pcm := []byte{0, 64, 0, 32, 1, 2, 3}
+	for _, rate := range []int{16000, 24000} {
+		var r resampler
+		if out := r.to16kF32(pcm, rate, 2); len(out) != 1 || out[0] != 0.375 {
+			t.Errorf("%d Hz: got %v, want [0.375]", rate, out)
+		}
+	}
+}
+
 // fakePipecat is a WebsocketServerTransport+ProtobufFrameSerializer bot: on
 // any audio it sends an interruption, a transcription, two text deltas and
 // 24 kHz TTS audio, then goes quiet (reply end by gap).
@@ -96,6 +123,8 @@ func fakePipecat(t *testing.T) (*httptest.Server, *sync.WaitGroup, func() []stri
 			mu.Unlock()
 			if d.Kind == KindAudio && !replied {
 				replied = true
+				// A truncated stereo frame must not start a reply before the interruption.
+				_ = ws.WriteMessage(websocket.BinaryMessage, EncodeAudio(Audio{PCM: []byte{1, 2}, SampleRate: 24000, NumChannels: 2}))
 				_ = ws.WriteMessage(websocket.BinaryMessage, EncodeInterruption(1))
 				_ = ws.WriteMessage(websocket.BinaryMessage, EncodeText(KindTranscription, Text{Text: "我回来啦"}))
 				_ = ws.WriteMessage(websocket.BinaryMessage, EncodeText(KindText, Text{Text: "欢迎"}))

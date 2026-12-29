@@ -77,16 +77,16 @@ func (m *Manager) retrieveForTurn(ctx context.Context, tag, query string, r core
 	defer cancel()
 	start := time.Now()
 	topK := opts.TopK
-	if reranker != nil {
-		topK = rerankCandidates(opts.TopK, opts.Candidates)
+	if topK <= 0 {
+		topK = 5 // match rag.Retriever.Retrieve
 	}
-	chunks, err := r.Retrieve(rctx, query, topK, opts.Threshold)
+	fetchK := topK
+	if reranker != nil {
+		fetchK = rerankCandidates(topK, opts.Candidates)
+	}
+	chunks, err := r.Retrieve(rctx, query, fetchK, opts.Threshold)
 	if err != nil {
 		log.Printf("[%s] rag degraded (%dms): %v", tag, time.Since(start).Milliseconds(), err)
-		return nil
-	}
-	if len(chunks) == 0 {
-		log.Printf("[%s] rag: no hits (%dms)", tag, time.Since(start).Milliseconds())
 		return nil
 	}
 	if reranker != nil && len(chunks) > 1 {
@@ -100,8 +100,12 @@ func (m *Manager) retrieveForTurn(ctx context.Context, tag, query string, r core
 			log.Printf("[%s] rerank: %d candidates +%dms", tag, len(chunks), time.Since(rstart).Milliseconds())
 		}
 	}
-	if len(chunks) > opts.TopK {
-		chunks = chunks[:opts.TopK]
+	if len(chunks) > topK {
+		chunks = chunks[:topK]
+	}
+	if len(chunks) == 0 {
+		log.Printf("[%s] rag: no hits (%dms)", tag, time.Since(start).Milliseconds())
+		return nil
 	}
 	log.Printf("[%s] rag: %d chunks (top=%.3f) +%dms", tag, len(chunks), chunks[0].Score, time.Since(start).Milliseconds())
 	return chunks

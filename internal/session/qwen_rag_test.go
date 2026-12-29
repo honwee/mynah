@@ -35,6 +35,43 @@ func ragOpts() RAGOptions {
 	return RAGOptions{Enabled: true, TopK: 2, Threshold: 0, Timeout: 2 * time.Second}
 }
 
+type fakeReranker struct {
+	chunks []core.Chunk
+}
+
+func (f *fakeReranker) Rerank(context.Context, string, []core.Chunk) ([]core.Chunk, error) {
+	return f.chunks, nil
+}
+
+func TestRetrieveForTurnTopK(t *testing.T) {
+	m := &Manager{}
+	hits := make([]core.Chunk, 6)
+	cases := []struct {
+		name      string
+		topK      int
+		reranker  core.Reranker
+		wantFetch int
+		wantLen   int
+	}{
+		{"zero", 0, nil, 5, 5},
+		{"negative", -1, nil, 5, 5},
+		{"positive", 2, nil, 2, 2},
+		{"rerank with default", 0, &fakeReranker{chunks: hits}, 20, 5},
+		{"empty rerank", 2, &fakeReranker{}, 12, 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &fakeRetriever{chunks: hits}
+			opts := ragOpts()
+			opts.TopK = tc.topK
+			got := m.retrieveForTurn(context.Background(), "test", "q", r, tc.reranker, opts)
+			if r.gotTopK != tc.wantFetch || len(got) != tc.wantLen {
+				t.Fatalf("requested %d and returned %d chunks, want %d and %d", r.gotTopK, len(got), tc.wantFetch, tc.wantLen)
+			}
+		})
+	}
+}
+
 // The knowledge a qwen push-to-talk turn seeds is exactly what the local brain
 // injects as a system message: same retriever, same rendering. This pins the
 // contract seedQwenRAG relies on — msgs[0].Content carries the framed chunks.

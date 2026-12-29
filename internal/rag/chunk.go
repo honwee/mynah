@@ -24,8 +24,8 @@ func Chunk(text string, size, overlap int) []string {
 		if end >= len(runes) {
 			end = len(runes)
 		} else {
-			// prefer a natural boundary in the last 20% of the window
-			for i := end; i > end-size/5 && i > start; i-- {
+			// Only cut in the last 20% if the next start (i-overlap) advances.
+			for i := end; i > end-size/5 && i > start+overlap; i-- {
 				switch runes[i-1] {
 				case '\n', '。', '！', '？', '；', '.', '!', '?', ';':
 					end = i
