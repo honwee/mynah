@@ -311,6 +311,7 @@ func (e *Extension) upload(ttsBase func() string) http.HandlerFunc {
 			return
 		}
 		var clips [][]byte
+		var firstClipName string
 		for _, fh := range fhs {
 			if fh.Size > maxUploadBytes {
 				fail(w, http.StatusRequestEntityTooLarge, "an audio sample exceeds 20MB")
@@ -328,6 +329,9 @@ func (e *Extension) upload(ttsBase func() string) http.HandlerFunc {
 				return
 			}
 			if len(b) > 0 {
+				if len(clips) == 0 {
+					firstClipName = fh.Filename
+				}
 				clips = append(clips, b)
 			}
 		}
@@ -349,12 +353,12 @@ func (e *Extension) upload(ttsBase func() string) http.HandlerFunc {
 			} else if wav, ok := e.transcodeToWAV(req.Context(), clips[0]); ok {
 				raw = wav
 			} else {
-				raw, uploadName = clips[0], fhs[0].Filename
+				raw, uploadName = clips[0], firstClipName
 			}
 		} else if wav, ok := e.transcodeToWAV(req.Context(), clips[0]); ok {
 			raw = wav
 		} else {
-			raw, uploadName = clips[0], fhs[0].Filename
+			raw, uploadName = clips[0], firstClipName
 		}
 
 		// Re-encode the validated form for the upstream request.
