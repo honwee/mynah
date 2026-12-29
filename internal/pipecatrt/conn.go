@@ -219,7 +219,8 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 		switch d.Kind {
 		case KindAudio:
 			a := d.Audio
-			if a.SampleRate == 0 || a.NumChannels == 0 || len(a.PCM) == 0 {
+			rate, ch := int(a.SampleRate), int(a.NumChannels)
+			if !hasPCMFrame(a.PCM, rate, ch) {
 				continue
 			}
 			mu.Lock()
@@ -231,7 +232,7 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 				cb.OnReplyStart()
 			}
 			if cb.OnPCM != nil {
-				cb.OnPCM(rs.to16kF32(a.PCM, int(a.SampleRate), int(a.NumChannels)))
+				cb.OnPCM(rs.to16kF32(a.PCM, rate, ch))
 			}
 		case KindText:
 			mu.Lock()
@@ -259,6 +260,11 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 	}
 }
 
+// A complete PCM frame needs one 16-bit sample per channel.
+func hasPCMFrame(pcm []byte, rate, ch int) bool {
+	return rate > 0 && ch > 0 && len(pcm)/2 >= ch
+}
+
 // resampler converts 16-bit PCM at any rate / channel count to 16 kHz mono
 // float32 by linear interpolation, carrying the fractional position across
 // calls so chunk boundaries do not click.
@@ -270,6 +276,9 @@ type resampler struct {
 }
 
 func (r *resampler) to16kF32(pcm []byte, rate, ch int) []float32 {
+	if !hasPCMFrame(pcm, rate, ch) {
+		return nil
+	}
 	n := len(pcm) / 2 / ch
 	mono := make([]float32, n)
 	for i := 0; i < n; i++ {
