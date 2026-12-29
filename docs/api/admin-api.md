@@ -19,6 +19,7 @@
 | GET | /health | 各依赖服务并行探活 |
 | GET | /features | 当前服务的能力开关与引擎信息 |
 | GET | /channels | 频道列表，含冻结的形象、实际引擎和版本号 |
+| POST | /channels | 发布频道，创建时用 `audio_only` 选择视频或纯音频模式 |
 | GET | /channels/quota | 各引擎的 worker 数及在线频道配额 |
 | PATCH | /channels/{id} | 编辑频道设置、音色及可选的形象绑定 |
 | POST | /channels/{id}/republish | 用当前配置重新发布频道 |
@@ -106,6 +107,12 @@ curl $BASE/features -H "Authorization: Bearer $TOKEN"
 ```
 
 前端按 `data.features` 显示相应入口。频道形象编辑由独立的启动开关控制。
+
+## 创建频道
+
+`POST /channels` 要求提供 `name` 和唯一的 `slug`。例如，提交 `{"name":"lab","slug":"lab","audio_only":true}` 会创建一个公开的纯音频频道，默认并发上限为 1。若指定 `"access_mode":"token"`，请用响应中的 `data.access_token` 生成[纯音频频道的实验室链接](/zh/guide/channels#audio-only)。返回的 `data.share_url` 仍指向标准视频访客页。
+
+`audio_only` 默认为 `false`（视频频道）。设为 `true` 时，服务端忽略 `avatar`，不占用形象 worker 配额。模式仅在创建时确定，`PATCH /channels/{id}` 和 `POST /channels/{id}/republish` 都会保留原模式。更换或清空视频频道的 `avatar` 也不会将其转为纯音频频道。要切换模式，请用新的 slug 创建频道。
 
 ## 频道形象与并发配额
 

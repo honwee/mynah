@@ -29,7 +29,7 @@ voice cloning, and an optional setup wizard.
 
 > **2D video** with the default FlashHead avatar engine needs an
 > **NVIDIA GPU (4090-class)**; the lighter wav2lipLS profile runs on more
-> modest GPUs. **One avatar worker serves one live session at a time** — see
+> modest GPUs. **One avatar worker serves one video session at a time** — see
 > [Capacity & scaling](#capacity--scaling) before planning a deployment.
 > You can use a remote worker or render a VRM avatar in the browser.
 
@@ -37,10 +37,9 @@ voice cloning, and an optional setup wizard.
 
 ## What it is
 
-Mynah is a Go realtime core (**`cored`**) that streams synchronized
-video + audio from a Python avatar worker to a browser over **WebRTC**. It
-receives a WebRTC offer, opens a bidirectional gRPC session to the avatar
-engine, feeds it **TTS audio** (from text, or from an **LLM** chat turn), and
+Mynah's Go realtime core (**`cored`**) streams media over **WebRTC**. For
+2D video, it receives an offer, opens a bidirectional gRPC session to a Python
+avatar worker, feeds it **TTS audio** (from text or an **LLM** chat turn), and
 paces the encoded VP8/H.264 + Opus frames back to the browser. Optional **voice
 input** (ASR worker) and **semantic turn-taking** (a turn-detector worker that
 decides when the user has actually finished speaking) make it a full
@@ -68,10 +67,11 @@ be **commercially usable** out of the box.
   gesture while the brain is still composing and plays it the moment the reply
   ends. Backed by the Jev cognition model, with a zero-dependency rules
   provider as the offline fallback. See `docs/guide/instinct.md`.
-- **A console, not a script** — avatars, voices, knowledge base (pgvector RAG
+- **Admin console** — avatars, voices, knowledge base (pgvector RAG
   with optional reranking), channel publishing with access control and
-  concurrency quotas, an engine pool with a VRAM budget, one-click avatar swap
-  per channel, session monitor.
+  concurrency quotas, an engine pool with a VRAM budget, and a session monitor.
+  Changing a video channel's avatar without republishing requires
+  `--allow-channel-avatar-edit` (off by default). See [Channels](docs/guide/channels.md).
 - **Avatar training from a video** — upload a talking video, the pipeline
   picks the best speaking-base frame (MediaPipe, no InsightFace), and the new
   likeness becomes selectable with a baked living-standby idle loop.
@@ -142,8 +142,8 @@ host, steady state per worker; the console recomputes capacity from your GPU):
 |---|---|---|---|
 | **Lightest** | wav2lipLS ≈ **2 GB** + ASR 1.4 GB, EdgeTTS 0 | ≈ 3.5 GB | any 6 GB card (RTX 2060 / 3050 / 4060 class) |
 | Quality | FlashHead ≈ 6.6 GB *or* MuseTalk 1.5 ≈ 7.7 GB, + ASR | ≈ 8–9 GB | 12 GB card (RTX 3060 12G / 4070) — one live session |
-| Pool | 2 × MuseTalk + ASR, or MuseTalk + FlashHead | ≈ 17–20 GB | 24 GB card (3090 / 4090) — 2–3 concurrent sessions |
-| **No GPU** | remote avatar worker + cloud LLM/TTS | 0 | laptop / VPS runs `cored` + console |
+| Pool | 2 × MuseTalk + ASR | ≈ 17 GB | 24 GB card (3090 / 4090) — 2 concurrent video sessions |
+| **No local GPU** | remote avatar worker + cloud LLM/TTS | 0 locally | laptop / VPS runs `cored` + console |
 
 For wav2lipLS, keep `FACE_SIZE=256` so [setup](deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)
 downloads [wav2lipls-256.pth](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth).
@@ -161,23 +161,22 @@ Get the **384** checkpoint from the community group or mynah@au56.com.
 
 ## Capacity & scaling
 
-Be honest about this before a deployment plan: **one avatar worker serves one
-live session at a time** (a second concurrent offer gets "engine busy"). The
-FlashHead reference runs at 1.56× realtime on a 4090, i.e. one GPU ≈ one
-concurrent visitor with headroom for TTS. What this means in practice:
+**Each video session holds one avatar worker**, including while idle. The
+admin avatar playground shares the same pool. `cored` dispatches each session
+to a free worker that matches the avatar's engine, or any free worker if the
+avatar has no engine binding. If none is available, the visitor offer returns HTTP 503.
 
-- **Single-host demo / kiosk / booth**: works out of the box — that's the
-  designed sweet spot.
-- **N concurrent visitors**: run N avatar-worker processes on N GPUs (each is
-  an independent gRPC endpoint) and route sessions yourself — a thin router in
-  front of `/offer` (pick an idle worker, forward) is straightforward since
-  workers are stateless between sessions. Built-in multi-worker scheduling is
-  on the roadmap, not in the box today.
-- **Published channels** enforce `max_concurrent` per channel, and the visitor
-  endpoints are rate-limited per IP (`--visitor-rate-limit`); see
-  [SECURITY.md](SECURITY.md) before exposing anything to the public internet.
-- The admin **playground drives the same worker** as visitors — a debug
-  session competes with a live one.
+Choose one way to configure the pool. With a fixed list such as
+`--worker 127.0.0.1:9414,127.0.0.1:9415`, `cored` waits for each worker at
+startup. A dynamic pool (`--worker-pool 127.0.0.1:9414-9419`) can start
+empty. `cored` probes the port range as workers join or leave.
+
+**Video and audio-only channels** both enforce `max_concurrent` (HTTP 429
+when full). Only enabled video channels count against the pool's total and per-engine
+quotas. [Audio-only channels](docs/guide/channels.md) can serve live VRM
+replies with zero avatar workers. They still need `cored`, PostgreSQL and a
+speech provider. Per-IP request limits (`--visitor-rate-limit`) apply
+separately. See [SECURITY.md](SECURITY.md) before public deployment.
 
 ## Architecture
 
@@ -219,7 +218,7 @@ Layers with one contract between each pair (full write-up: [docs → Architectur
 
 ## Performance
 
-Measured on the public demo host (one RTX 4090, Qwen realtime brain, two engine workers online), 2026-10-11. Idle costs no GPU: silence is a baked loop replayed by cored.
+Measured on the public demo host (one RTX 4090, Qwen realtime brain, two engine workers online), 2026-10-11. Replaying a baked idle loop in cored saves avatar inference between turns.
 
 | Metric | MuseTalk 1.5 (512) | FlashHead half-body (720×1280) |
 |---|---|---|
@@ -235,25 +234,47 @@ Measured on the public demo host (one RTX 4090, Qwen realtime brain, two engine 
 
 ## Integration / API
 
-cored exposes a small visitor-facing HTTP surface (default `:8020`, or `:8455`
-TLS). Responses are wrapped `{code:0, data:…}` on success.
+Standalone `cored` listens on HTTP `:8020` by default. HTTPS is optional
+(`--tls-listen`). For the standard video page at `/channel/{slug}` or the
+browser SDK, see [Embed](docs/guide/embed.md). Channel routes require `--db`.
 
-| Route | Method | Body | Purpose |
-|---|---|---|---|
-| `/offer` | POST | `{sdp, type}` | WebRTC offer → `{sdp, type:"answer", sessionid}`; starts a session |
-| `/human` | POST | `{sessionid, text, type:"chat"\|"echo", interrupt}` | Make the avatar speak — `echo` = verbatim TTS, `chat` = through the LLM |
-| `/interrupt_talk` | POST | `{sessionid}` | Barge-in: cancel in-flight speech |
-| `/is_speaking` | POST | `{sessionid}` | Poll speaking state |
-| `/channel/{slug}` · `/channel/{slug}/config` · `/channel/offer` | GET/POST | — | Published visitor channels (token / domain / CIDR access control) |
+| Request | JSON body | Purpose |
+|---|---|---|
+| `POST /offer` | `{"sdp":"…","type":"offer"}` | Start a direct WebRTC session |
+| `POST /channel/offer` | `{"sdp":"…","type":"offer","slug":"sales","token":"…"}` | Join a published channel. Include `token` only for token-based admission |
+| `GET /channel/{slug}/config` | — | Read public display settings, including `audio_only` |
 
-The admin/control plane (`/api/v1/...`, requires `--db` + bearer auth) adds
-config, knowledge-base/RAG, channel CRUD, live-session introspection and a
-playground. See `internal/control` for the full route set.
+Successful offers and config reads return **top-level JSON**. Both offer
+routes return an answer like this when `--require-session-token` is enabled.
 
-> **On "embeddable" today:** integration is via this **REST + WebRTC** surface
-> (and the gRPC worker contracts), not a Go library import — `module mynah`
-> is app-shaped, not yet published for `go get`. A documented HTTP API + a minimal
-> web widget example are on the near-term roadmap.
+```json
+{"sdp":"…","type":"answer","sessionid":"100001","session_token":"…"}
+```
+
+By default the flag is off, the answer omits `session_token`, and controls
+use `sessionid` alone. When enabled, send both fields in the JSON body of
+**all five controls** below. Missing or invalid credentials return HTTP 401.
+Neither the channel `token` nor an admin JWT can replace `session_token`.
+
+| POST control | Additional fields and behavior |
+|---|---|
+| `/human` | `text`, `type` (`echo` to read aloud or `chat` to ask the brain), optional `interrupt` |
+| `/interrupt_talk` | None. Cancel the current turn |
+| `/is_speaking` | None. Read the boolean in `data` |
+| `/action` | `action`, e.g. `"wave"` if the video avatar has that clip |
+| `/set_audiotype` | None. This compatibility placeholder accepts an empty body when enforcement is off |
+
+For example, with enforcement on, post
+`{"sessionid":"100001","session_token":"…","type":"echo","text":"Hello"}`
+to `/human`. Controls wrap results in JSON. This call returns
+`{"code":0,"data":null}` on success. Application errors use `{"code":-1,"msg":"…"}`.
+
+With `--db`, use an admin bearer token for the [Admin API](docs/api/admin-api.md).
+To change a video channel's avatar via `PATCH /api/v1/channels/{id}`, first
+check that `GET /api/v1/features` returns `data.features.channel_avatar_edit`
+set to `true`. Otherwise PATCH ignores `avatar`. Switching engines on an
+enabled channel triggers a quota check. Send `{"avatar":""}` to clear the
+binding and follow the global choice. Changes affect new sessions only.
 
 ### Pluggable engines (gRPC worker contracts)
 

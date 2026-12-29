@@ -26,7 +26,7 @@ WebRTC 流式对话数字人：语音进、唇形同步视频出;形象/TTS/ASR/
 </div>
 
 > **2D 视频**默认使用 FlashHead 形象引擎，需要 **NVIDIA GPU（4090 级）**。
-> 轻量 wav2lipLS 路径可跑在更小的卡上。**一个形象 worker 同时服务一路会话**,
+> 轻量 wav2lipLS 路径可跑在更小的卡上。**一个形象 worker 同时服务一路视频会话**，
 > 部署规划请先读下面的[容量与扩展](#容量与扩展)。也可连接远程 worker，
 > 或在浏览器里渲染 VRM 形象。
 
@@ -35,14 +35,14 @@ WebRTC 流式对话数字人：语音进、唇形同步视频出;形象/TTS/ASR/
 - **真实时，不是生成视频**：云端大脑在你说完 0.2 秒内接话，唇形视频 1 秒内开口，插话立刻停。内置语义轮次模型（Smart Turn v3.2）判断你是否真的说完。数字见下面的[性能](#性能)。
 - **一张肖像，一个半身形象**：FlashHead 渲染整头贴回 720×1280 头到腰画布，待机呼吸与动作片段同画布烘焙，内置 Luna、Nova 预设；自己的肖像一步 prepare。
 - **有本能，不只会答**：本能层在大脑还在组织语言时选好表情和动作，说完即做。接 Jev 认知模型，断网自动降级到零依赖的关键词规则。见 `docs/zh/guide/instinct.md`。
-- **是控制台，不是脚本**：形象、声音、知识库（pgvector RAG + 精排）、频道发布、访问控制、并发配额、引擎池显存账、一键给频道换形象、会话监控。
+- **管理控制台**支持形象、声音、知识库（pgvector RAG + 精排）、频道发布、访问控制、并发配额、引擎池显存管理和会话监控。要在不重新发布的情况下更换视频频道的形象，需开启 `--allow-channel-avatar-edit`（默认关闭）。详见[发布频道](docs/zh/guide/channels.md)。
 - **传一段视频做形象**：自动选最佳说话基底帧（MediaPipe，不用 InsightFace），烘出活的待机，列表里直接可选。带授权确认。
 - **接进你的技术栈**：大脑可选本地 LLM、Qwen Realtime 语音到语音，或任意 **Pipecat** 流水线；形象/TTS/ASR 走 gRPC 与 OpenAI 兼容契约；自带 Python SDK、`pipecat-ai-mynah` 和 DeepSeek Harness 插件。
 - **许可干净**：FlashHead（Apache-2.0）、MuseTalk 1.5（MIT）、自训 wav2lipLS 轻量档。见 [LICENSING.md](LICENSING.md)。
 
 ## 是什么
 
-`cored`(Go 实时核心)通过 WebRTC 向浏览器推送音画同步的数字人流:接收
+`cored`（Go 实时核心）通过 WebRTC 向浏览器推送媒体流。2D 视频会话中，`cored` 接收
 offer → 与 Python 形象引擎建立 gRPC 会话 → 喂入 TTS 音频(文本直驱或 LLM
 对话)→ 按 25fps 帧栅格回推 VP8/H.264+Opus。接上 ASR worker 和语义轮次
 检测(判断用户"是否真说完了")即是完整的语音对语音闭环。`--db` 启用管理
@@ -105,8 +105,8 @@ go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_UR
 |---|---|---|---|
 | **最省** | wav2lipLS ≈ **2 GB** + 语音识别 1.4 GB，EdgeTTS 不占 | ≈ 3.5 GB | 任意 6 GB 显卡（RTX 2060 / 3050 / 4060 级） |
 | 画质 | FlashHead ≈ 6.6 GB *或* MuseTalk 1.5 ≈ 7.7 GB，+ 语音识别 | ≈ 8–9 GB | 12 GB 显卡（RTX 3060 12G / 4070），一路实时会话 |
-| 并发池 | 2 × MuseTalk + 语音识别，或 MuseTalk + FlashHead | ≈ 17–20 GB | 24 GB 显卡（3090 / 4090），2–3 路并发 |
-| **没有显卡** | 远端形象 worker + 云端 LLM/TTS | 0 | 笔记本 / 云主机只跑 `cored` 和控制台 |
+| 并发池 | 2 × MuseTalk + 语音识别 | ≈ 17 GB | 24 GB 显卡（3090 / 4090），2 路视频并发 |
+| **本机没有显卡** | 远端形象 worker + 云端 LLM/TTS | 本机为 0 | 笔记本 / 云主机只跑 `cored` 和控制台 |
 
 使用 wav2lipLS 时保留 `FACE_SIZE=256`，[安装脚本](deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)会下载公开权重 [wav2lipls-256.pth](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth)。
 worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙的形象，人脸裁剪图可用 192px 或 256px，后者会在内存中缩小。
@@ -118,12 +118,11 @@ worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙�
 
 ## 容量与扩展
 
-部署前请先想清楚：**一个形象 worker 同一时间只服务一路会话**（第二路并发 offer 会收到 "engine busy"）。FlashHead 参考实现在 4090 上跑到实时的 1.56 倍，也就是一张卡约等于一位同时在线的访客，还给 TTS 留有余量。实际意味着：
+**每路视频会话独占一个形象 worker**，待机时也不释放。管理后台的数字人调试台与访客共用同一个池。`cored` 按形象所需的引擎选择空闲 worker，未指定引擎时可选任意空闲 worker。没有可用的匹配 worker 时，访客 offer 返回 HTTP 503。
 
-- **单机演示 / 展台 / 一体机**：开箱即用，这正是设计的最佳场景。
-- **N 位同时在线的访客**：在 N 张卡上跑 N 个形象 worker 进程（每个都是独立的 gRPC 端点），自己做会话路由。worker 在会话之间无状态，在 `/offer` 前面加一层薄路由（挑空闲 worker、转发）并不复杂。内置的多 worker 调度在路线图上，目前还没有。
-- **已发布的频道**按频道限制 `max_concurrent`，访客接口按 IP 限流（`--visitor-rate-limit`）；暴露到公网前请先读 [SECURITY.md](SECURITY.md)。
-- 管理后台的**调试台和访客用的是同一个 worker**，调试会话会和线上会话抢资源。
+配置 worker 池有两种方式，二选一。使用固定列表（如 `--worker 127.0.0.1:9414,127.0.0.1:9415`）时，`cored` 启动时会等待每个 worker 就绪。使用动态池（如 `--worker-pool 127.0.0.1:9414-9419`）时，可空池启动，运行中会自动探测 worker 的加入和退出。
+
+**视频和纯音频频道**都受各自的 `max_concurrent` 限制（满额时返回 HTTP 429）。只有已启用的视频频道计入引擎池总配额和各引擎配额。[纯音频频道](docs/zh/guide/channels.md)在没有形象 worker 的情况下也能为 VRM 提供实时语音回复，仍需 `cored`、PostgreSQL 和语音服务。按 IP 限流（`--visitor-rate-limit`）独立生效。开放公网访问前请先读 [SECURITY.md](SECURITY.md)。
 
 ## 架构
 
@@ -165,7 +164,7 @@ worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙�
 
 ## 性能
 
-公开演示机实测：单张 RTX 4090，Qwen 实时大脑，两个引擎 worker 在线，2026-10-11。待机不占 GPU：静默时播放的是 cored 回放的烘焙循环。
+公开演示机实测：单张 RTX 4090，Qwen 实时大脑，两个引擎 worker 在线，2026-10-11。由 cored 回放烘焙好的待机循环，可以省去轮次间的形象推理。
 
 | 指标 | MuseTalk 1.5（512） | FlashHead 半身（720×1280） |
 |---|---|---|
@@ -181,19 +180,33 @@ worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙�
 
 ## 接入 / API
 
-cored 对访客开放一组很小的 HTTP 接口（默认 `:8020`，TLS 为 `:8455`）。成功时返回 `{code:0, data:…}`。
+单独运行 `cored` 时默认监听 HTTP `:8020`，可用 `--tls-listen` 开启 HTTPS。标准视频访客页 `/channel/{slug}` 和浏览器 SDK 的用法见[嵌入指南](docs/zh/guide/embed.md)。频道路由需要 `--db`。
 
-| 路由 | 方法 | 请求体 | 作用 |
-|---|---|---|---|
-| `/offer` | POST | `{sdp, type}` | WebRTC offer → `{sdp, type:"answer", sessionid}`，开始一路会话 |
-| `/human` | POST | `{sessionid, text, type:"chat"\|"echo", interrupt}` | 让数字人说话：`echo` 原文朗读，`chat` 经过 LLM |
-| `/interrupt_talk` | POST | `{sessionid}` | 插话打断：取消正在说的话 |
-| `/is_speaking` | POST | `{sessionid}` | 查询是否正在说话 |
-| `/channel/{slug}` · `/channel/{slug}/config` · `/channel/offer` | GET/POST | — | 已发布的访客频道（token / 域名 / CIDR 访问控制） |
+| 请求 | JSON 请求体 | 作用 |
+|---|---|---|
+| `POST /offer` | `{"sdp":"…","type":"offer"}` | 直接建立 WebRTC 会话 |
+| `POST /channel/offer` | `{"sdp":"…","type":"offer","slug":"sales","token":"…"}` | 加入已发布的频道。仅令牌模式需要传入频道准入密钥 `token` |
+| `GET /channel/{slug}/config` | — | 读取公开展示配置，含 `audio_only` |
 
-管理/控制面（`/api/v1/...`，需要 `--db` 和 Bearer 鉴权）另外提供配置、知识库/RAG、频道增删改、实时会话查看和调试台，完整路由见 `internal/control`。
+两种 offer 和配置查询成功时都直接返回**顶层 JSON**。开启 `--require-session-token` 后，两种 offer 的应答格式如下。
 
-> **关于"可嵌入"**：目前通过这组 **REST + WebRTC** 接口（以及 gRPC worker 契约）接入，而不是作为 Go 库引入。`module mynah` 是应用形态，还没有发布成可 `go get` 的库。HTTP API 文档和一个最小的网页组件示例在近期路线图上。
+```json
+{"sdp":"…","type":"answer","sessionid":"100001","session_token":"…"}
+```
+
+该开关默认关闭，应答中没有 `session_token`，控制请求只需用 `sessionid` 标识会话。开启后，调用下列**五个控制接口**时必须在 JSON 请求体中同时传入这两个字段，凭据缺失或无效时返回 HTTP 401。频道 `token` 和管理员 JWT 都不能代替 `session_token`。
+
+| 控制接口（POST） | 其他字段和作用 |
+|---|---|
+| `/human` | `text`、`type`（`echo` 朗读原文，`chat` 向对话大脑提问）、可选的 `interrupt` |
+| `/interrupt_talk` | 无。打断当前回合 |
+| `/is_speaking` | 无。读取 `data` 中的布尔值 |
+| `/action` | `action`，例如视频形象已配置的 `"wave"` 动作 |
+| `/set_audiotype` | 无。兼容占位接口，未开启会话令牌校验时接受空请求体 |
+
+例如，开启校验后，向 `/human` 提交 `{"sessionid":"100001","session_token":"…","type":"echo","text":"你好"}`。控制接口用 JSON 封装结果。本次调用成功时返回 `{"code":0,"data":null}`，业务错误格式为 `{"code":-1,"msg":"…"}`。
+
+用 `--db` 开启[管理 API](docs/api/admin-api.md) 后，使用管理员 Bearer 令牌鉴权。通过 `PATCH /api/v1/channels/{id}` 更换视频频道的形象前，先确认 `GET /api/v1/features` 返回的 `data.features.channel_avatar_edit` 为 `true`，否则 PATCH 会忽略 `avatar`。已启用的频道切换引擎时会检查配额。提交 `{"avatar":""}` 可解除绑定，跟随全局选择。变更只对新会话生效。
 
 ### 可插拔引擎（gRPC worker 契约）
 

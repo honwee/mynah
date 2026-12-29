@@ -8,7 +8,7 @@ title: 常见问题
 
 **页面说麦克风不可用。** 浏览器只在安全来源下给麦克风。用 HTTPS 端口（8443 / 8455），接受自签证书或装正式证书（[部署 → TLS](./deploy#tls)）。本地测试时 `http://127.0.0.1` 也算安全来源。
 
-**"engine busy" / "数字人正忙"。** 一个 worker 服务一路会话。要么等，要么加 worker（本地服务 → 引擎池），要么换更大的卡。对话调试页和访客抢的是同一批 worker。
+**「数字人正忙」/ "all avatars busy"（HTTP 503）。** 当前没有引擎匹配的空闲形象 worker 可以接入这路视频会话。先确认所需引擎正在运行。可以等其他会话结束，或在「本地服务 → 引擎池组合」给该引擎增加 worker。对话调试页和访客共用同一个池。
 
 **管理员密码在哪？** 数据库首次初始化时在 cored 日志里打印一次：`docker compose logs cored | grep "initial admin"`。首次登录必须改。
 
@@ -22,19 +22,19 @@ title: 常见问题
 
 ## 用起来
 
-**同时能几个人聊？** 显存放得下几个 worker 就几个：wav2lipLS 约每 2GB 一个，MuseTalk 或 FlashHead 约每 7–8GB 一个，再加 ASR。24GB 的卡跑 2–3 路高清会话。控制台替你算账并守住频道上限。
+**同时能几个人聊？** 每个频道最多同时接入 `max_concurrent` 路会话。每路视频会话还需要一个引擎匹配的[形象 worker](./hardware)。[纯音频频道](./channels#audio-only)不占 worker 配额。两种模式达到频道并发上限时都会返回 HTTP 429（`channel at capacity`）。
 
-**没有显卡能跑吗？** cored 和控制台可以。数字人引擎需要某处有一张卡；按小时租一台，`AVATAR_ADDR` 指过去（[快速开始路线 C](./quickstart#路线-c-无显卡)）。
+**服务器没有显卡能跑吗？** [VRM 本地预览](./quickstart#preview)在浏览器中运行，无需 cored。[VRM 实时频道](./quickstart#live)需要 cored、PostgreSQL 和语音服务，形象 worker 池可以为空。视频模式下，可在开发版 Compose 中把 `AVATAR_ADDR` 指向[远程 worker](./quickstart#路线-c-无显卡)。
 
 **怎么把公司资料喂给它？** 把 `.txt` / `.md` 传进[知识库](./knowledge)并打开 RAG。它按你的文档回答；仍可能答错，用「检索测试」多试，人设里把边界写清楚。
 
 **手机上能用吗？** 手机浏览器直接用，不装 App。首次使用会请求麦克风权限。
 
-**能放进我自己的网站吗？** 能：iframe、SDK 或自定义元素。见[嵌入](./embed)。
+**能放进我自己的网站吗？** 视频频道可[嵌入访客页或使用 SDK](./embed)，也可用 SDK 提供的自定义元素。访客页和 SDK 都会请求视频。[纯音频频道](./channels#audio-only)请用 VRM 实验室或自定义 WebRTC 客户端。
 
-**会做动作吗？** 形象可以携带烘焙好的一次性动作（目前有 `wave`）。访客有按钮，SDK 和 Agent 有接口。
+**会做动作吗？** 视频频道的访客页会为可用的烘焙动作显示按钮。自定义客户端调用 `POST /action` 时需带上 `action` 和 `sessionid`，若已签发 `session_token`，也要一并提交。SDK 没有直接触发动作的方法。纯音频会话没有服务端动作片段。
 
-**能打断它吗？** 能。直接开口，轮次检测会发现并让它停下。代码里调 `interrupt()`。
+**能打断它吗？** 启用语音输入后可以开口打断。使用 SDK 时调用 `interrupt()`。VRM 实验室的实时频道只接收音频，请点击 **Interrupt** 按钮打断。
 
 ## 许可与商业
 

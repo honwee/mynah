@@ -12,8 +12,8 @@ title: Agents (DeepSeek Harness plugin)
 
 | Tool | Does | Needs admin login |
 |---|---|---|
-| `mynah_speak` | avatar says `text`; `echo` verbatim or `chat` through Mynah's brain; queues behind the current sentence unless `interrupt=true` | no |
-| `mynah_action` | gesture such as `wave` | no |
+| `mynah_speak` | read `text` aloud (`echo`) or ask Mynah's brain (`chat`) | no |
+| `mynah_action` | play a gesture available on the video avatar, such as `wave` | no |
 | `mynah_interrupt` | stop talking | no |
 | `mynah_sessions` | live sessions and their ids | yes |
 | `mynah_channels` | published channels, URLs, available gestures | yes |
@@ -38,7 +38,9 @@ Then point it at your instance in the profile's `cordis.patch.yml` (or `MYNAH_UR
     password: "********"
 ```
 
-Open a channel page, click 开始对话, and ask the agent: *"find the live Mynah session, wave, introduce yourself, then report system health."*
+With `--require-session-token` off (the default), open a video channel that has a `wave` clip, click 开始对话 and ask the agent to *find the live Mynah session, wave, introduce itself and report system health*.
+
+With the flag on, a session ID alone is insufficient. The admin listing (`GET /api/v1/sessions`) returns IDs but omits `session_token`. To speak, wave or interrupt, the integration must send the token from that session's offer response alongside `sessionid`. Neither the admin JWT nor the channel access key authorizes these controls.
 
 ## Latency, measured
 
@@ -46,4 +48,4 @@ On the public demo (Qwen realtime brain): request to first cloud audio 0.37–0.
 
 ## Other agent frameworks
 
-The plugin is a thin wrapper over five HTTP routes; porting it to another framework is an afternoon. See [Embed, level 3](./embed#level-3-raw-http).
+For the offer and control request formats, see [Embed, level 3](./embed#level-3-raw-http).

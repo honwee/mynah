@@ -53,7 +53,7 @@ Only JWTs issued with revocation enabled carry the account's version in `ver`. E
 
 **Channels are snapshots.** When you publish, the current model, voice, brain mode and knowledge settings are frozen into the channel. You can keep experimenting in the console without changing what visitors see; press "republish" to roll the new settings out. Branding fields (name, logo, background) are live metadata and change immediately.
 
-**Capacity is explicit.** One avatar worker serves one session. The Services page computes how many workers fit in your VRAM from measured per-engine figures and refuses pool compositions that do not fit. Channel concurrency caps are allocated out of that pool, so you can promise a department "three simultaneous visitors" and have the system enforce it.
+**Capacity is explicit.** Every channel has a visitor limit (`max_concurrent`). Each video session also needs a compatible avatar worker. For managed GPU pools, the Services page shows the VRAM budget and worker quota by engine. The VRM lab renders in the browser, so its [audio-only channels](./channels#audio-only) use no avatar worker quota.
 
 <img src="/screens/services.png" alt="Services: engine pool and VRAM budget" style="border:1px solid #e5e7eb;border-radius:8px">
 
