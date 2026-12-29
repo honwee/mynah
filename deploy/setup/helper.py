@@ -18,7 +18,7 @@ Endpoints:
   GET  /api/resources             GPUs (nvidia-smi) + disk free  → preflight
   GET  /api/status                per-component health + chosen mode
   POST /api/connect/<key>         {base_url,model?,api_key?} → test + remember (remote)
-  POST /api/provision/<key>       {gpu?} → run deploy/setup/<key>.sh on that GPU (local)
+  POST /api/provision/<key>       {gpu?} → run the component's installer on that GPU (local)
   GET  /api/provision/<key>/stream SSE of the script's stdout (+ exit)
   POST /api/launch                bring up cored once components are green
 """
@@ -62,6 +62,12 @@ COMPONENTS = [
      "vram_gb": 10, "disk_gb": 12},
 ]
 COMP_BY_KEY = {c["key"]: c for c in COMPONENTS}
+SCRIPT_BY_KEY = {
+    "llm": "ollama.sh",
+    "tts": "tts.sh",
+    "avatar": "avatar.sh",
+    "launch": "launch.sh",
+}
 
 # Runtime choices: key -> {mode:"local"|"remote", url|addr, gpu, model, api_key}
 _CONFIG = {}
@@ -142,7 +148,7 @@ def _status():
 
 
 def _run_script(key, extra_env=None):
-    script = os.path.join(SCRIPTS, key + ".sh")
+    script = os.path.join(SCRIPTS, SCRIPT_BY_KEY[key])
     job = {"lines": [], "done": False, "code": None, "started": time.time()}
     with _LOCK:
         _JOBS[key] = job

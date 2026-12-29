@@ -8,6 +8,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"mynah/core"
+	"mynah/internal/config"
 	"mynah/internal/knowledge"
 	"mynah/internal/rag"
 )
@@ -300,6 +302,12 @@ func (s *Server) handleDocReindex(w http.ResponseWriter, r *http.Request) {
 // handleSearchTest runs a retrieval with optional parameter overrides — the
 // console's tuning playground. Does not touch the live rag config.
 func (s *Server) handleSearchTest(w http.ResponseWriter, r *http.Request) {
+	cfg := s.deps.Config.Current().RAG
+	retriever := rag.NewRetriever(s.deps.DB, rag.NewEmbedder(cfg.EmbedURL, cfg.EmbedModel))
+	serveSearchTest(w, r, cfg, retriever, s.reranker())
+}
+
+func serveSearchTest(w http.ResponseWriter, r *http.Request, cfg config.RAG, retriever core.Retriever, reranker core.Reranker) {
 	var req struct {
 		Query     string   `json:"query"`
 		TopK      *int     `json:"top_k"`
@@ -313,16 +321,17 @@ func (s *Server) handleSearchTest(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "query is required")
 		return
 	}
-	cfg := s.deps.Config.Current().RAG
 	topK := cfg.TopK
 	if req.TopK != nil {
 		topK = *req.TopK
+	}
+	if topK <= 0 {
+		topK = 5 // match rag.Retriever.Retrieve
 	}
 	threshold := float32(cfg.Threshold)
 	if req.Threshold != nil {
 		threshold = *req.Threshold
 	}
-	reranker := s.reranker()
 	useRerank := reranker != nil
 	if req.Rerank != nil {
 		useRerank = *req.Rerank && reranker != nil
@@ -331,7 +340,6 @@ func (s *Server) handleSearchTest(w http.ResponseWriter, r *http.Request) {
 	if useRerank {
 		fetchK = cfg.CandidateCount(topK)
 	}
-	retriever := rag.NewRetriever(s.deps.DB, rag.NewEmbedder(cfg.EmbedURL, cfg.EmbedModel))
 	start := time.Now()
 	chunks, err := retriever.Retrieve(r.Context(), req.Query, fetchK, threshold)
 	if err != nil {
