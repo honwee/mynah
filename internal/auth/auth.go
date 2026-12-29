@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/crypto/bcrypt"
 
 	"mynah/core"
@@ -23,18 +25,29 @@ import (
 const tokenTTL = 24 * time.Hour
 
 var (
-	ErrBadCredentials = errors.New("invalid username or password")
-	ErrBadToken       = errors.New("invalid or expired token")
+	ErrBadCredentials          = errors.New("invalid username or password")
+	ErrBadToken                = errors.New("invalid or expired token")
+	ErrVerificationUnavailable = errors.New("token verification unavailable")
 )
 
+type Options struct {
+	RevokeTokensOnPasswordChange bool
+}
+
 type Provider struct {
-	db     *store.Store
-	secret []byte
+	db             core.DBConn
+	secret         []byte
+	revokeOnChange bool
 }
 
 // New bootstraps the admin account and JWT secret if absent.
 func New(ctx context.Context, db *store.Store) (*Provider, error) {
-	p := &Provider{db: db}
+	return NewWithOptions(ctx, db, Options{})
+}
+
+// NewWithOptions fixes the token policy for the lifetime of the provider.
+func NewWithOptions(ctx context.Context, db *store.Store, opts Options) (*Provider, error) {
+	p := &Provider{db: db.Pool, revokeOnChange: opts.RevokeTokensOnPasswordChange}
 
 	var secretHex string
 	err := db.Pool.QueryRow(ctx,
@@ -81,13 +94,15 @@ func New(ctx context.Context, db *store.Store) (*Provider, error) {
 
 func (p *Provider) Login(ctx context.Context, username, password string) (string, bool, error) {
 	var (
-		id         int64
+		id, epoch  int64
 		hash       string
 		mustChange bool
 	)
-	err := p.db.Pool.QueryRow(ctx,
-		`SELECT id, password_hash, must_change_password FROM admins WHERE username = $1`,
-		username).Scan(&id, &hash, &mustChange)
+	// Read hash and epoch together so a concurrent rotation cannot grant
+	// a new generation to a login made with the old password.
+	err := p.db.QueryRow(ctx,
+		`SELECT id, password_hash, must_change_password, token_epoch FROM admins WHERE username = $1`,
+		username).Scan(&id, &hash, &mustChange, &epoch)
 	if err != nil {
 		return "", false, ErrBadCredentials
 	}
@@ -99,6 +114,9 @@ func (p *Provider) Login(ctx context.Context, username, password string) (string
 		"usr": username,
 		"exp": time.Now().Add(tokenTTL).Unix(),
 		"iat": time.Now().Unix(),
+	}
+	if p.revokeOnChange {
+		claims["ver"] = strconv.FormatInt(epoch, 10)
 	}
 	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(p.secret)
 	if err != nil {
@@ -121,13 +139,51 @@ func (p *Provider) Verify(ctx context.Context, token string) (*core.Identity, er
 	if !ok {
 		return nil, ErrBadToken
 	}
-	var id int64
-	fmt.Sscan(fmt.Sprint(claims["sub"]), &id)
 	usr, _ := claims["usr"].(string)
 	if usr == "" {
 		return nil, ErrBadToken
 	}
+	if !p.revokeOnChange {
+		// Preserve legacy subject parsing and stateless verification.
+		var id int64
+		fmt.Sscan(fmt.Sprint(claims["sub"]), &id)
+		return &core.Identity{ID: id, Username: usr}, nil
+	}
+
+	id, ok := decimalClaim(claims["sub"])
+	if !ok || id == 0 {
+		return nil, ErrBadToken
+	}
+	epoch, ok := decimalClaim(claims["ver"])
+	if !ok {
+		return nil, ErrBadToken
+	}
+	var current int64
+	err = p.db.QueryRow(ctx, `SELECT token_epoch FROM admins WHERE id = $1`, id).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrBadToken
+	}
+	if err != nil {
+		return nil, fmt.Errorf("%w: lookup admin token epoch: %w", ErrVerificationUnavailable, err)
+	}
+	if epoch != current {
+		return nil, ErrBadToken
+	}
 	return &core.Identity{ID: id, Username: usr}, nil
+}
+
+// Require the canonical decimal string, including "0" for a new account.
+func decimalClaim(value any) (int64, bool) {
+	s, ok := value.(string)
+	if !ok {
+		return 0, false
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	return n, err == nil && n >= 0 && strconv.FormatInt(n, 10) == s
+}
+
+func (p *Provider) ReauthRequiredAfterPasswordChange() bool {
+	return p.revokeOnChange
 }
 
 func (p *Provider) ChangePassword(ctx context.Context, ident *core.Identity, oldPw, newPw string) error {
@@ -135,7 +191,7 @@ func (p *Provider) ChangePassword(ctx context.Context, ident *core.Identity, old
 		return errors.New("new password must be at least 8 characters")
 	}
 	var hash string
-	if err := p.db.Pool.QueryRow(ctx,
+	if err := p.db.QueryRow(ctx,
 		`SELECT password_hash FROM admins WHERE id = $1`, ident.ID).Scan(&hash); err != nil {
 		return ErrBadCredentials
 	}
@@ -146,8 +202,17 @@ func (p *Provider) ChangePassword(ctx context.Context, ident *core.Identity, old
 	if err != nil {
 		return err
 	}
-	_, err = p.db.Pool.Exec(ctx,
-		`UPDATE admins SET password_hash = $1, must_change_password = false, updated_at = now() WHERE id = $2`,
-		string(newHash), ident.ID)
-	return err
+	// Advance even when checks are disabled, so re-enabling them cannot
+	// revive a token from before this change. Only replace the hash we checked.
+	tag, err := p.db.Exec(ctx, `
+		UPDATE admins SET password_hash = $1, must_change_password = false,
+		    token_epoch = token_epoch + 1, updated_at = now()
+		WHERE id = $2 AND password_hash = $3`, string(newHash), ident.ID, hash)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return ErrBadCredentials
+	}
+	return nil
 }

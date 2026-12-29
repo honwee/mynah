@@ -1,0 +1,2 @@
+ALTER TABLE admins
+    ADD COLUMN token_epoch BIGINT NOT NULL DEFAULT 0;

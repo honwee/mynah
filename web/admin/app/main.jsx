@@ -10,6 +10,7 @@ const SCENARIO_MAP = {
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
   "scenario": "正常运行",
   "channelAvatarEdit": false,
+  "revokeOnPasswordChange": false,
   "forceChange": false
 }/*EDITMODE-END*/;
 
@@ -214,6 +215,7 @@ function App() {
   window.__plTweaks = {
     scenario: SCENARIO_MAP[tweaks.scenario] || "normal",
     channelAvatarEdit: tweaks.channelAvatarEdit,
+    revokeOnPasswordChange: !!tweaks.revokeOnPasswordChange,
     forceChange: !!tweaks.forceChange,
   };
 
@@ -267,9 +269,7 @@ function AppInner({ tweaks, setTweak, lang, setLang, theme, setTheme }) {
   /* 401 全局拦截 */
   React.useEffect(() => {
     const fn = () => {
-      PL.token.set(null);
-      localStorage.removeItem("pl_must_change");
-      setAuthed(false); setMustChange(false);
+      handleLogout();
       toast.error(t("登录已过期，请重新登录"));
     };
     document.addEventListener("pl:unauthorized", fn);
@@ -298,7 +298,16 @@ function AppInner({ tweaks, setTweak, lang, setLang, theme, setTheme }) {
   function handleLogout() {
     PL.token.set(null);
     localStorage.removeItem("pl_must_change");
-    setAuthed(false); setMustChange(false);
+    setAuthed(false); setMustChange(false); setPwModal(false);
+  }
+  function handlePasswordChanged(reauthRequired) {
+    if (reauthRequired) return handleLogout();
+    if (mustChange) {
+      localStorage.removeItem("pl_must_change");
+      setMustChange(false);
+      navigate("/");
+    }
+    setPwModal(false);
   }
   function handleRestartRequired() {
     sessionStorage.setItem("pl_restart", "1");
@@ -318,7 +327,7 @@ function AppInner({ tweaks, setTweak, lang, setLang, theme, setTheme }) {
     body = (
       <React.Fragment>
         <FloatControls theme={theme} setTheme={setTheme} lang={lang} setLang={setLang} />
-        <ForceChangePage onDone={() => { localStorage.removeItem("pl_must_change"); setMustChange(false); navigate("/"); }} />
+        <ForceChangePage onDone={handlePasswordChanged} />
       </React.Fragment>
     );
   } else {
@@ -375,7 +384,7 @@ function AppInner({ tweaks, setTweak, lang, setLang, theme, setTheme }) {
       {body}
       {pwModal ? (
         <Modal title={t("修改密码")} onClose={() => setPwModal(false)}>
-          <PasswordForm onDone={() => setPwModal(false)} onCancel={() => setPwModal(false)} />
+          <PasswordForm onDone={handlePasswordChanged} onCancel={() => setPwModal(false)} />
         </Modal>
       ) : null}
       <DemoTweaks tweaks={tweaks} setTweak={setTweak} toast={toast} />
@@ -392,6 +401,7 @@ function DemoTweaks({ tweaks, setTweak, toast }) {
         options={["正常运行", "部分组件异常", "高负载（多会话）", "空数据（新部署）", "管理服务不可达"]}
         onChange={(v) => { setTweak("scenario", v); toast.ok("场景已切换：" + v); }} />
       <TweakToggle label="首次登录强制改密" value={tweaks.forceChange} onChange={(v) => setTweak("forceChange", v)} />
+      {PL.mode() === "mock" && <TweakToggle label="改密后需重新登录" value={tweaks.revokeOnPasswordChange} onChange={(v) => setTweak("revokeOnPasswordChange", v)} />}
       {PL.mode() === "mock" && <TweakToggle label="允许编辑频道形象" value={tweaks.channelAvatarEdit} onChange={(v) => setTweak("channelAvatarEdit", v)} />}
       <TweakButton label="模拟登录过期（下次请求 401）" onClick={() => { window.PLMock.expireSession(); toast.warn("下一个请求将返回 401"); }} />
       <TweakButton label="重置演示数据" onClick={() => { window.PLMock.reset(); toast.ok("演示数据已重置"); setTimeout(() => location.reload(), 600); }} />

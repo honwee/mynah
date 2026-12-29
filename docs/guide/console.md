@@ -11,7 +11,28 @@ The console is a single-page app served by cored on the admin port (`https://<ho
 
 ## Sign in
 
-One admin account. The initial password is printed once in the cored log (`initial admin`); the first login forces a change. Tokens are JWTs valid for 24 hours. Change the password any time under the account menu or `POST /api/v1/auth/password`.
+Sign in as `admin` with the initial password printed once in the cored log (`initial admin`). The console requires a password change on first login. Later, use the account menu or `POST /api/v1/auth/password`. Admin JWTs expire after 24 hours.
+
+By default, you stay signed in after changing your password. With revocation enabled, both the first-login form and the account menu return you to sign-in after a successful change. Use your new password. If you mistype the old password, correct it in the form. If your token expires or is revoked, sign in again.
+
+### Admin token revocation
+
+To enable revocation, start cored with `--revoke-admin-tokens-on-password-change` (default `false`). Use the same setting on every replica serving the admin API. This setting requires a restart and is unavailable in the console.
+
+**Enabling revocation forces anyone with a token that lacks `ver` to sign in again. Disabling it during rollback can make revoked tokens valid again until their original expiry.**
+
+| Admin token or event | Off (default) | On |
+|---|---|---|
+| Pre-upgrade JWT without `ver` | Valid until expiry | Rejected immediately |
+| JWT issued while off | Valid until expiry | Rejected immediately |
+| `ver` matches the account's current version | Valid until expiry | Valid until expiry |
+| Stale `ver` | Valid until expiry | Rejected |
+| Password change succeeds | Existing logins stay valid | All earlier tokens for that account are revoked, including the caller's |
+| Password change fails | No revocation | No revocation |
+| cored restarts | Tokens keep their original expiry | Revocations persist in PostgreSQL |
+| Verification database unavailable | No database lookup | Access denied (HTTP 503) |
+
+Only JWTs issued with revocation enabled carry the account's version in `ver`. Every successful password change advances that version, even while revocation is off. Revocation applies at the next authorization check after the change commits. Requests already admitted and active streams continue.
 
 ## Pages
 

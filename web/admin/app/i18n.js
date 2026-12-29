@@ -42,9 +42,9 @@ window.PLI18N = (function () {
     "两次输入不一致": "Passwords do not match", "当前密码不正确": "Current password is incorrect",
     "新密码不符合要求": "New password does not meet requirements",
     "密码已修改，当前登录保持有效": "Password changed — current session remains valid",
+    "密码已修改，请使用新密码重新登录": "Password changed. Sign in again with your new password.",
     "确认修改": "Change password", "请修改初始密码": "Change the initial password",
     "首次登录需设置新密码后才能进入控制台": "Set a new password to enter the console on first sign-in",
-    "修改并进入控制台": "Change & enter console",
     "登录已过期，请重新登录": "Session expired — please sign in again",
 
     /* ---- 导航 / 框架 ---- */

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,6 +21,7 @@ type authTestProvider struct {
 	ident      core.Identity
 	mustChange bool
 	loginErr   error
+	verifyErr  error
 	changeErr  error
 
 	loginUser, loginPassword string
@@ -35,6 +37,9 @@ func (p *authTestProvider) Login(_ context.Context, username, password string) (
 
 func (p *authTestProvider) Verify(_ context.Context, token string) (*core.Identity, error) {
 	p.verifyCalls++
+	if p.verifyErr != nil {
+		return nil, p.verifyErr
+	}
 	if token == "" || token != p.token {
 		return nil, auth.ErrBadToken
 	}
@@ -145,6 +150,30 @@ func TestAuthMe(t *testing.T) {
 	}
 }
 
+func TestAuthVerificationFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		err    error
+		status int
+		msg    string
+	}{
+		{"rejected", fmt.Errorf("stale: %w", auth.ErrBadToken), http.StatusUnauthorized, "invalid or expired token"},
+		{"legacy provider", errors.New("rejected by provider"), http.StatusUnauthorized, "invalid or expired token"},
+		{"unavailable", fmt.Errorf("%w: internal database error", auth.ErrVerificationUnavailable), http.StatusServiceUnavailable, "authentication temporarily unavailable"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &authTestProvider{token: rand.Text(), verifyErr: tc.err}
+			body := fmt.Sprintf(`{"old_password":%q,"new_password":%q}`, rand.Text(), rand.Text())
+			req := httptest.NewRequest("POST", "/api/v1/auth/password", strings.NewReader(body))
+			req.Header.Set("Authorization", "Bearer "+p.token)
+			serveAuth(t, p, req, tc.status, tc.msg)
+			if p.verifyCalls != 1 || p.changedFor != nil {
+				t.Fatal("failed verification must stop before ChangePassword")
+			}
+		})
+	}
+}
+
 func TestAuthPassword(t *testing.T) {
 	const tooShort = "new password must be at least 8 characters"
 	for _, tc := range []struct {
@@ -170,9 +199,33 @@ func TestAuthPassword(t *testing.T) {
 			if p.oldPassword != oldPw || p.newPassword != tc.newPw {
 				t.Error("ChangePassword did not receive the submitted passwords")
 			}
-			if tc.err == nil && data["changed"] != true {
-				t.Error("password change was not acknowledged")
+			if tc.err == nil && (len(data) != 1 || data["changed"] != true) {
+				t.Error("expected only changed=true in the legacy response")
 			}
 		})
+	}
+}
+
+type authTestPolicy struct {
+	*authTestProvider
+	reauth bool
+}
+
+func (p authTestPolicy) ReauthRequiredAfterPasswordChange() bool { return p.reauth }
+
+func TestAuthPasswordReauthentication(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		p := authTestPolicy{&authTestProvider{token: rand.Text()}, enabled}
+		body := fmt.Sprintf(`{"old_password":%q,"new_password":%q}`, rand.Text(), rand.Text())
+		req := httptest.NewRequest("POST", "/api/v1/auth/password", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+p.token)
+		data := serveAuth(t, p, req, http.StatusOK, "")
+		want := map[string]any{"changed": true}
+		if enabled {
+			want["reauth_required"] = true
+		}
+		if !maps.Equal(data, want) {
+			t.Errorf("reauth=%t: expected exactly %v", enabled, want)
+		}
 	}
 }

@@ -33,6 +33,11 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 	ok(w, map[string]any{"id": id.ID, "username": id.Username})
 }
 
+// Providers without this optional capability keep the original response.
+type passwordChangePolicy interface {
+	ReauthRequiredAfterPasswordChange() bool
+}
+
 func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		OldPassword string `json:"old_password"`
@@ -50,5 +55,9 @@ func (s *Server) handlePassword(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	ok(w, map[string]any{"changed": true})
+	data := map[string]any{"changed": true}
+	if policy, hasPolicy := s.deps.Auth.(passwordChangePolicy); hasPolicy && policy.ReauthRequiredAfterPasswordChange() {
+		data["reauth_required"] = true
+	}
+	ok(w, data)
 }
