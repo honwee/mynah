@@ -3,7 +3,8 @@
 
 Drop-in alternative to server.py / wav2lip_server.py: same
 proto/avatarengine/v1 contract, model-agnostic pump from avatar_common.
-Use --face-size 192, 256 or 384 with a matching checkpoint and baked avatar.
+The checkpoint determines the model size. The v0.1.0 public asset uses 192px
+face crops, including when selected with --face-size 256.
 
 Model assets (checkpoint + baked avatar dir) are NOT vendored — they are fetched
 by deploy/setup/wav2lipls.sh into $PL_MODELS_DIR and passed here via --ckpt /
@@ -47,7 +48,10 @@ CKPT = {192: os.environ.get("WAV2LIPLS_CKPT_192", ""),
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=9414)
-    ap.add_argument("--face-size", type=int, default=384, choices=CKPT.keys())
+    ap.add_argument("--face-size", type=int, default=384, choices=CKPT.keys(),
+                    help="requested size and checkpoint selector (standalone default: 384). "
+                         "Weights determine the effective size. The public v0.1.0 256 asset "
+                         "uses 192px faces and accepts 192px or 256px bakes.")
     ap.add_argument("--ckpt", default=os.environ.get("WAV2LIPLS_CKPT", ""),
                     help="LS checkpoint (.pth); else $WAV2LIPLS_CKPT / $WAV2LIPLS_CKPT_<size>")
     ap.add_argument("--avatar-dir", default=os.environ.get("AVATAR_DIR", ""),
@@ -67,13 +71,13 @@ def main():
     if not ckpt or not os.path.exists(ckpt):
         raise SystemExit(
             f"wav2lipLS checkpoint not found for face_size={args.face_size}: {ckpt!r}\n"
-            f"  run  deploy/setup/wav2lipls.sh  (or the setup wizard) to fetch it, or pass "
+            f"  run deploy/setup/wav2lipls.sh to fetch it, or pass "
             f"--ckpt / set $WAV2LIPLS_CKPT.")
     if not args.avatar_dir or not os.path.isdir(args.avatar_dir):
         raise SystemExit(
             f"avatar dir not found: {args.avatar_dir!r}\n"
-            f"  run  deploy/setup/wav2lipls.sh  (or the setup wizard) to fetch the default "
-            f"avatar, or pass --avatar-dir / set $AVATAR_DIR.")
+            f"  pass --avatar-dir / set $AVATAR_DIR to a baked avatar, or export "
+            f"DEFAULT_AVATAR_URL and run deploy/setup/wav2lipls.sh.")
 
     log.info("loading Wav2LipLSEngine (face_size=%d) ...", args.face_size)
     engine = Wav2LipLSEngine(args.avatar_dir, ckpt, args.face_size,
@@ -90,7 +94,7 @@ def main():
     pbg.add_AvatarEngineServicer_to_server(
         AvatarSessionServicer(engine, dims, idle_frames=None, preroll=args.preroll,
                               h264_codec=args.h264_codec,
-                              health_detail=f"wav2lipLS avatar engine (face_size={args.face_size})"), server)
+                              health_detail=f"wav2lipLS avatar engine (face_size={engine.face_size})"), server)
     server.add_insecure_port(f"[::]:{args.port}")
     server.start()
     log.info("AvatarEngine (wav2lipLS) gRPC worker READY on :%d", args.port)

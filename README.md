@@ -131,14 +131,16 @@ host, steady state per worker; the console recomputes capacity from your GPU):
 
 | profile | avatar engine | VRAM | fits on |
 |---|---|---|---|
-| **Lightest** | wav2lipLS (256) ≈ **2 GB** + ASR 1.4 GB, EdgeTTS 0 | ≈ 3.5 GB | any 6 GB card (RTX 2060 / 3050 / 4060 class) |
+| **Lightest** | wav2lipLS ≈ **2 GB** + ASR 1.4 GB, EdgeTTS 0 | ≈ 3.5 GB | any 6 GB card (RTX 2060 / 3050 / 4060 class) |
 | Quality | FlashHead ≈ 6.6 GB *or* MuseTalk 1.5 ≈ 7.7 GB, + ASR | ≈ 8–9 GB | 12 GB card (RTX 3060 12G / 4070) — one live session |
 | Pool | 2 × MuseTalk + ASR, or MuseTalk + FlashHead | ≈ 17–20 GB | 24 GB card (3090 / 4090) — 2–3 concurrent sessions |
 | **No GPU** | remote avatar worker + cloud LLM/TTS | 0 | laptop / VPS runs `cored` + console |
 
-wav2lipLS weights: the **256** checkpoint is public and downloaded automatically
-([Release asset](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth)); the sharper **384**
-checkpoint is distributed in the community group — or ask at mynah@au56.com.
+For wav2lipLS, keep `FACE_SIZE=256` so [setup](deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)
+downloads [wav2lipls-256.pth](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth).
+The worker logs an override to **192px** for this file. Supply a baked avatar
+with 192px face crops or 256px crops, which the worker downsizes in memory.
+Get the **384** checkpoint from the community group or mynah@au56.com.
 
 - **TTS**: EdgeTTS (default) uses no GPU; Qwen3-TTS via vLLM-omni needs ~3 GB
   more and enables voice cloning.

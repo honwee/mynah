@@ -11,7 +11,7 @@ SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_DIR="$SETUP_DIR/../compose"
 AVATAR_PORT="${AVATAR_PORT:-9420}"
 FACE_SIZE="${FACE_SIZE:-256}"
-# 256 weights are public (GitHub Release); 384 is handed out in the community
+# 256 selects the public filename (v0.1.0 runs at 192px). 384 is handed out in the community
 # group / on request (mynah@au56.com) — set WAV2LIPLS_CKPT_URL or drop the .pth in place.
 if [ -z "${WAV2LIPLS_CKPT_URL:-}" ] && [ "$FACE_SIZE" = "256" ]; then
   WAV2LIPLS_CKPT_URL="https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth"
@@ -34,6 +34,9 @@ fetch_url() {  # $1=url  $2=dest (file or dir)  $3=kind(file|tar)
   docker run --rm -e URL="$url" -e DEST="$dest" -e KIND="$kind" \
     -v "$PL_MODELS_DIR:$PL_MODELS_DIR" python:3.10-slim bash -c '
       set -e
+      # The slim image does not include curl.
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends curl
       if [ "$KIND" = tar ]; then
         mkdir -p "$DEST"
         echo "  下载并解包 -> $DEST"

@@ -57,7 +57,7 @@ $EDITOR .env        # 填 PL_MODELS_DIR（模型目录）、AVATAR_GPU、端口
 python3 ../setup/helper.py          # → http://127.0.0.1:9500，每个组件点「一键安装」
 ```
 
-也可以直接跑脚本，例如最轻引擎 `bash ../setup/wav2lipls.sh`。
+若选用最轻量的 wav2lipLS，请按 [wav2lipLS 配置与启动说明](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)完成第 2、3 步。下方默认命令启动的是 FlashHead。
 
 ### 3. 启动
 

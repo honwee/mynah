@@ -9,8 +9,8 @@ LS differs from the plain wav2lip backend (wav2lip_engine.py):
   * model = wav2lipls.models.Human(sr=False), fp16, with an LSTM that carries
     (hn,cn) across frames and resets every syncnet_T=12 frames.
   * _correction edge-feather + green-mask paste-back (cleaner than a hard paste).
-  * face_size 256 or 384 — set via WAV2LIPLS_FACE_SIZE before importing Human;
-    the checkpoint must match (256->checkpoint_step001430000, 384->...2130000).
+  * face_size inferred from the checkpoint. The v0.1.0 wav2lipls-256.pth
+    (checkpoint_step001430000) fits this worker's 192 configuration.
 
 Adapts the wav2lipLS reference inference + HuBERT audio-feature step into one
 background thread fed by push_audio() / drained by read_video_frame().
@@ -36,11 +36,54 @@ def _device(dev=None):
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def _checkpoint_config(checkpoint):
+    """Identify the compatible worker configuration, independent of the filename."""
+    if isinstance(checkpoint, dict):
+        checkpoint = checkpoint.get("state_dict", checkpoint)
+    if not isinstance(checkpoint, dict) or not all(isinstance(k, str) for k in checkpoint):
+        raise ValueError("expected a wav2lipLS state dict or a checkpoint containing 'state_dict'")
+    state = {}
+    for key, value in checkpoint.items():
+        while key.startswith(("module.", "_orig_mod.")):
+            key = key.split(".", 1)[1]
+        if key in state:
+            raise ValueError(f"duplicate wav2lipLS checkpoint key after removing prefixes: {key}")
+        state[key] = value
+    weight = getattr(state.get("audioBlocks.fc.0.weight"), "shape", None)
+    bias = getattr(state.get("audioBlocks.fc.0.bias"), "shape", None)
+    # Both 192 and 384 fuse at 3x3. Only 384 has a seventh downsampling block.
+    depth = sum(k.startswith("face_encoder.down.") and k.endswith(".0.conv.weight") for k in state)
+    sizes = {(6, (9, 40, 3)): 192, (6, (16, 40, 3)): 256, (7, (9, 40, 3)): 384}
+    size = sizes.get((depth, weight))
+    if size and bias == weight[:1]:
+        return state, size
+    raise ValueError(f"incompatible wav2lipLS checkpoint: face_encoder depth={depth}, "
+                     f"audioBlocks.fc.0 weight={weight}, bias={bias}. Expected 6 blocks with "
+                     "9 or 16 channels, or 7 with 9, and shapes [channels, 40, 3] and [channels]")
+
+
+def _load_model(ckpt, requested_size):
+    from wav2lipls.models import Human
+    state, size = _checkpoint_config(torch.load(ckpt, map_location="cpu", weights_only=True))
+    if size != requested_size:
+        log.warning("wav2lipLS checkpoint %s overrides --face-size=%d: using face_size=%d "
+                    "to match the audio and face encoders", ckpt, requested_size, size)
+    model = Human(sr=False, face_size=size)
+    model.load_state_dict(state, strict=True)
+    return model.eval()
+
+
 def _read_imgs(paths):
-    return [cv2.imread(p) for p in paths]  # BGR uint8
+    images = []
+    for path in paths:
+        img = cv2.imread(path)  # BGR uint8
+        if img is None:
+            raise ValueError(f"cannot decode avatar image {path}")
+        images.append(img)
+    return images
 
 
-def load_avatar_data(avatar_dir):
+def load_avatar_data(avatar_dir, face_size):
     full_dir = os.path.join(avatar_dir, "full_imgs")
     face_dir = os.path.join(avatar_dir, "face_imgs")
     with open(os.path.join(avatar_dir, "coords.pkl"), "rb") as f:
@@ -52,6 +95,18 @@ def load_avatar_data(avatar_dir):
 
     full = _read_imgs(_sorted(full_dir))
     face = _read_imgs(_sorted(face_dir))
+    if not face or len(face) != len(full) or len(face) != len(coords):
+        raise ValueError(f"{avatar_dir}: expected matching nonempty full_imgs, face_imgs and coords, "
+                         f"got {len(full)}, {len(face)} and {len(coords)}")
+    size = face[0].shape[0]
+    if any(img.shape != (size, size, 3) for img in face):
+        raise ValueError(f"{face_dir}: all face_imgs must be square and the same size")
+    if size == 256 and face_size == 192:
+        log.warning("resizing 256x256 face_imgs in %s to 192x192 in memory for this checkpoint", face_dir)
+        face = [cv2.resize(img, (192, 192), interpolation=cv2.INTER_AREA) for img in face]
+    elif size != face_size:
+        raise ValueError(f"{face_dir}: face_imgs are {size}px but the checkpoint requires "
+                         f"{face_size}px. Bake the avatar with --img_size {face_size}")
     log.info("avatar loaded: %d full %s, %d face %s, %d coords",
              len(full), full[0].shape, len(face), face[0].shape, len(coords))
     return full, face, coords
@@ -91,12 +146,10 @@ class Wav2LipLSEngine:
     def __init__(self, avatar_dir, ckpt, face_size, hubert_dir=None,
                  batch_size=16, l=10, r=10, fps=25, device=None,
                  infer_silence=False):
-        os.environ["WAV2LIPLS_FACE_SIZE"] = str(int(face_size))
         if hubert_dir:
             os.environ["WAV2LIPLS_HUBERT_DIR"] = hubert_dir
         self.device = _device(device)
         self.dtype = torch.float16
-        self.face_size = int(face_size)
         self.batch_size = int(batch_size)
         self.l = int(l)
         self.r = int(r)
@@ -115,24 +168,12 @@ class Wav2LipLSEngine:
         # Idle (between turns) is unaffected — cored plays baked idle locally.
         self.infer_silence = bool(infer_silence)
 
-        # model (face_size env already set) + hubert feature extractor
-        from wav2lipls.models import Human
-        from wav2lipls.audio2feature import Audio2Feature
-        log.info("loading wav2lipLS Human (face_size=%d) ckpt=%s", self.face_size, ckpt)
-        model = Human(sr=False)
-        sd = torch.load(ckpt, map_location="cpu")
-        sd = sd.get("state_dict", sd)
-        model.load_state_dict({k.replace("module.", "").replace("_orig_mod.", ""): v for k, v in sd.items()})
-        self.model = model.to(self.device, dtype=self.dtype).eval()
-        self.audio_proc = Audio2Feature()
+        self.model = _load_model(ckpt, int(face_size)).to(self.device, dtype=self.dtype)
+        self.face_size = self.model.face_size
+        self.load_avatar(avatar_dir)
 
-        self.frame_list, self.face_list, self.coord_list = load_avatar_data(avatar_dir)
-        self.modelres = self.face_list[0].shape[0]
-        if self.modelres != self.face_size:
-            raise SystemExit(f"face_imgs are {self.modelres}px but --face-size={self.face_size}; "
-                             f"bake the avatar with --img_size {self.face_size}")
-        h, w = self.frame_list[0].shape[:2]
-        self.H, self.W = h - (h % 2), w - (w % 2)
+        from wav2lipls.audio2feature import Audio2Feature
+        self.audio_proc = Audio2Feature()
 
         self._gen = 0
         self._index = 0
@@ -171,8 +212,7 @@ class Wav2LipLSEngine:
         log.info("wav2lipLS warmup done (batch=%d res=%d)", self.batch_size, self.face_size)
 
     def load_avatar(self, avatar_dir, **_):
-        self.frame_list, self.face_list, self.coord_list = load_avatar_data(avatar_dir)
-        self.modelres = self.face_list[0].shape[0]
+        self.frame_list, self.face_list, self.coord_list = load_avatar_data(avatar_dir, self.face_size)
         h, w = self.frame_list[0].shape[:2]
         self.H, self.W = h - (h % 2), w - (w % 2)
 

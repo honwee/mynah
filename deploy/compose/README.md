@@ -98,13 +98,25 @@ unless you ask for it:
 | Engine | Profile | Port | Image | Notes |
 |---|---|---|---|---|
 | **FlashHead** (512 float head) | *(default)* | 9421 | `mynah/flashhead:dev` | best quality; heavier (diffusers/xfuser/mediapipe); needs `setup-flashhead.sh` |
-| **wav2lipLS** (256/384) | `wav2lipls` | 9420 | `mynah/avatar:dev` | light/low-VRAM, high frame-rate; `FACE_SIZE=256` (public weights, auto-downloaded) / `384` (weights from the community group or mynah@au56.com); assets via `deploy/setup/wav2lipls.sh` (`WAV2LIPLS_CKPT_URL`/`DEFAULT_AVATAR_URL`) |
+| **wav2lipLS** | `wav2lipls` | 9420 | `mynah/avatar:dev` | Low VRAM. `FACE_SIZE=256` selects the public release. For `384`, request weights from the community group or mynah@au56.com. |
 
-To use wav2lipLS **instead of** FlashHead, name the services so they don't both
-grab a GPU, and point cored at its port:
+Keep **`FACE_SIZE=256`** for [wav2lipls-256.pth](https://github.com/honwee/mynah/releases/download/v0.1.0/wav2lipls-256.pth).
+Setup downloads it to `$PL_MODELS_DIR/wav2lipls/wav2lipls-256.pth` if absent.
+The worker checks the weights and logs an override to **192px** for this file.
+Native 256 and 384 checkpoints keep their own resolutions.
+
+Supply a baked avatar under `$PL_MODELS_DIR/avatars/personalive-default/`
+(`full_imgs/`, `face_imgs/`, `coords.pkl`) or export `DEFAULT_AVATAR_URL` for setup.
+Use square 192px face crops for the public file. The worker also accepts uniform
+256px crops and logs when it downsizes them in memory. Full frames stay unchanged.
+
+Run from `deploy/compose`. Setup reads shell variables, so export the same values
+as in `.env` (including any custom `AVATAR_DIR` or `WAV2LIPLS_CKPT`).
+Setup also fetches HuBERT. Name the services to avoid starting FlashHead.
 
 ```bash
-# wav2lipLS (light)
+export PL_MODELS_DIR=/srv/mynah/models FACE_SIZE=256 AVATAR_GPU=0
+bash ../setup/wav2lipls.sh
 AVATAR_ADDR=127.0.0.1:9420 docker compose --profile wav2lipls up -d --build cored avatar turn
 ```
 
