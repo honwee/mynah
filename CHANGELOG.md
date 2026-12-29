@@ -27,6 +27,7 @@
 - cored discards retrieval and reranking results that arrive after the RAG deadline (#32).
 - Voice cloning preserves the first nonempty clip's filename when forwarding unconverted audio (#36).
 - Avatar training and motion uploads now reject duplicate `video` fields with HTTP 400 and return HTTP 413 as soon as a video exceeds 200 MiB.
+- Full Compose shares training and motion uploads between cored and avatartrain at the same absolute paths. Training, motion extraction and idle baking now all honor `IDLEBAKE_PORT`.
 
 ### Tests
 
@@ -34,6 +35,8 @@
 - Added tests for streaming TTS, voice cloning, reranking and document parsing (#34).
 - Added tests for the turn detection client, avatar training and motion extraction (#37).
 - Added coverage for the ASR and avatar-engine gRPC clients, PostgreSQL connection failures and migration retries.
+- Added `bash scripts/test-all.sh` for local Go race tests, optional PostgreSQL tests, JavaScript, shell and Python suites.
+- Added static checks for both Compose manifests, including the shared upload volume. No runtime Compose smoke test was performed.
 
 ### Dependencies
 

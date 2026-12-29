@@ -1,10 +1,8 @@
-# Mynah dev/debug stack — cored + avatar(FlashHead) + turn-detector.
-# Scope: only the services you iterate on are containerized. TTS(:8091)/LLM
-# ollama(:11434)/ASR(:9402)/postgres stay as host-native services; containers
-# reach them over the host network. Safe to run next to another cored on the
-# same host — pick fresh ports + a dedicated GPU in .env.
+# Mynah dev/debug stack — cored + FlashHead + turn detector + EdgeTTS (:8091).
+# cored reaches external Ollama (:11434) and ASR (:9402) over the host network.
+# To run alongside another stack, pick free ports and a dedicated GPU in .env.
 #
-# Usage:  cp .env.example .env  &&  edit  &&  docker compose up -d --build
+# See README.md for dev TLS and model setup before starting the stack.
 # host networking is used because cored does pion WebRTC (ICE needs UDP ranges)
 # and every --worker/--tts/--llm/--asr already targets 127.0.0.1.
 # MYNAH_WORKER_BIND optionally restricts inference listeners. cored forwards
@@ -172,11 +170,9 @@ services:
       - --idle-dir=${FLASHHEAD_IDLE_DIR:-}
 
   # ---- Avatar-TRAINING worker (opt-in via `--profile avatartrain`) -----------
-  # The image-training pipeline orchestrator (:9405). Not part of the realtime
-  # path — driven by the control plane (admin upload -> queue -> bake). stdlib
-  # HTTP, but /extract + /bake shell out to LivePortrait + FlashHead stages. The
-  # unified mynah/avatartrain:dev image runs BOTH stage runtimes in one
-  # python (deps are compatible), so PL_*_PY all point at the in-container python.
+  # Standalone pipeline worker (:9425). Dev cored has no --db or admin routes.
+  # /train uses a dedicated MediaPipe venv. /extract and /bake share the
+  # LivePortrait + FlashHead runtime.
   avatartrain:
     <<: *host
     profiles: [avatartrain]

@@ -145,12 +145,10 @@ steady state, which cuts each bake's Stage A by ~265s.
 
 ### Avatar-training worker (profile `avatartrain`)
 
-The image-training pipeline orchestrator (`:9425`) — driven by the control plane,
-**not** part of the realtime path. One unified image (`mynah/avatartrain:dev`,
-built `FROM mynah/flashhead:dev` + ffmpeg + LivePortrait's delta deps) runs
-all three endpoints; `/extract` and `/bake` shell out to LivePortrait + FlashHead
-stages that on the host are two separate conda envs but here collapse to the single
-in-container python (deps are compatible).
+The dev profile starts a standalone worker on `:9425`. Dev cored omits
+`--db`, so its admin upload routes are disabled. The worker image builds on
+`mynah/flashhead:dev` and runs `/train` in a dedicated MediaPipe environment.
+`/extract` and `/bake` share the LivePortrait and FlashHead runtime.
 
 ```bash
 docker compose --profile avatartrain up -d --build avatartrain
@@ -158,9 +156,12 @@ docker compose --profile avatartrain up -d --build avatartrain
 
 | Endpoint | Method | Contract | Cost |
 |---|---|---|---|
-| `/train` | POST `{job_id,name,video_path}` | stub → `{status}` (poll `/train/status/{id}`) | stdlib, seconds, no GPU |
+| `/train` | POST `{job_id,name,video_path}` | Extract `portrait.jpg` and `meta.json` (poll `/train/status/{job_id}` with the returned ID) | CPU, ffmpeg + MediaPipe |
 | `/extract` | POST | LivePortrait motion template → `.pkl` in `MOTION_PKL_DIR` | GPU, ~1–2 min |
 | `/bake` | POST | FlashHead neutral → LivePortrait transfer → ffmpeg → `idle_<name>.h264f` | GPU, ~6 min |
+
+For tests, set `PL_TRAIN_MODE=simulate` in the worker environment to simulate
+`/train` progress without processing video.
 
 Repos (`LIVEPORTRAIT_DIR`/`FLASHHEAD_DIR`) + model weights are
 bind-mounted read-only; output dirs (`TRAIN_ARTIFACT_DIR`/`MOTION_PKL_DIR`/`BAKE_DIR`/
@@ -214,6 +215,7 @@ docker compose --env-file .env.prod -f docker-compose.full.yml logs cored
 On a fresh database the initial admin password appears once in the log. Change it immediately and protect the admin listener and logs.
 
 - cored discovers workers through `--worker-pool`. Each video session needs a free worker. Audio-only channels do not reserve worker slots.
+- For training, motion extraction and idle baking, also start `avatartrain` (`IDLEBAKE_PORT`, default `9405`). cored writes training and motion videos to the persistent `avatar-uploads` volume under `/app/uploads`. The worker mounts it read-only at the same path.
 - MuseTalk needs the engine repo, weights and baked avatar available at the same absolute paths on the host and inside the worker.
 - Full Compose mounts `MODELSCOPE_CACHE` at `/root/.cache/modelscope`. Pre-provision SenseVoiceSmall and FSMN-VAD under `hub/models/iic/` or `models/iic/`. With cloud VAD, the microphone path still needs the ASR worker for Opus decoding. `ASR_EXTRA_ARGS=--decode-only` skips the models and disables transcription.
 - EdgeTTS runs on `8091`. Stop it or change ports before starting the optional `qwen-tts` service `tts`.
