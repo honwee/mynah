@@ -35,18 +35,22 @@ func (e *lifecycleEngine) Session(ctx context.Context, _ ...grpc.CallOption) (pb
 
 type lifecycleStream struct {
 	pb.AvatarEngine_SessionClient
-	ctx      context.Context
-	frames   chan *pb.ServerFrame
-	start    *pb.SessionSpec
-	startErr error
-	onClose  func()
-	closes   atomic.Int32
+	ctx         context.Context
+	frames      chan *pb.ServerFrame
+	start       *pb.SessionSpec
+	startErr    error
+	onInterrupt func() error
+	onClose     func()
+	closes      atomic.Int32
 }
 
 func (s *lifecycleStream) Send(f *pb.ClientFrame) error {
 	if f.GetStart() != nil {
 		s.start = f.GetStart()
 		return s.startErr
+	}
+	if f.GetInterrupt() != nil && s.onInterrupt != nil {
+		return s.onInterrupt()
 	}
 	if f.GetClose() != nil {
 		s.closes.Add(1)
@@ -118,7 +122,7 @@ func lifecycleOffer(t *testing.T) string {
 	return offer.SDP
 }
 
-func checkLifecycleReconnect(t *testing.T, m *Manager, offer string) {
+func checkLifecycleReconnect(t *testing.T, m *Manager, offer, previousID string) {
 	t.Helper()
 	if got := m.ListSessions(); len(got) != 0 {
 		t.Fatalf("sessions after teardown: %+v", got)
@@ -130,8 +134,15 @@ func checkLifecycleReconnect(t *testing.T, m *Manager, offer string) {
 	if err != nil {
 		t.Fatalf("reconnect: %v", err)
 	}
-	if m.ListWorkers()[0].Session != id || !m.KickSession(id) {
-		t.Fatal("reconnected session did not own the worker")
+	// A delayed callback from the old stream can arrive after the same
+	// worker has been assigned to the new session.
+	m.remove(previousID)
+	workers := m.ListWorkers()
+	if s := m.Get(id); s == nil || s.ctx.Err() != nil || len(workers) != 1 || workers[0].Session != id {
+		t.Fatalf("removing stale session %q disrupted reconnect %q: workers=%+v", previousID, id, workers)
+	}
+	if !m.KickSession(id) {
+		t.Fatal("could not kick the reconnected session")
 	}
 }
 
@@ -211,11 +222,45 @@ func TestWorkerAvatarSelection(t *testing.T) {
 	}
 }
 
+// Hold sendMu inside a normal RPC write before teardown starts. Cancellation
+// must unblock that write before Close can use the stream.
+func kickDuringBlockedSend(t *testing.T, s *Session, stream *lifecycleStream) {
+	t.Helper()
+	started := make(chan struct{})
+	sent := make(chan error, 1)
+	stream.onInterrupt = func() error {
+		close(started)
+		<-stream.ctx.Done()
+		if stream.closes.Load() != 0 {
+			return errors.New("Close overtook the in-flight Send")
+		}
+		return stream.ctx.Err()
+	}
+	t.Cleanup(s.cancel) // unblock the writer even if teardown regresses
+	go func() {
+		sent <- s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Interrupt{Interrupt: &pb.Interrupt{}}})
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("interrupt did not reach the stream")
+	}
+	go s.mgr.KickSession(s.ID)
+	select {
+	case err := <-sent:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked Send returned %v, want context cancellation", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("teardown did not unblock Send")
+	}
+}
+
 func TestWorkerSessionTeardown(t *testing.T) {
 	offer := lifecycleOffer(t)
 	for _, cause := range []string{
 		"immediate EOF", "EOF after ready", "engine error before ready", "engine error after ready",
-		"zero FPS", "stalled Close", "concurrent kick, disconnect and EOF",
+		"zero FPS", "stalled Close", "blocked Send", "concurrent kick, disconnect and EOF",
 	} {
 		t.Run(cause, func(t *testing.T) {
 			m, stream := newLifecycleManager(t)
@@ -266,6 +311,8 @@ func TestWorkerSessionTeardown(t *testing.T) {
 				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Ready{Ready: &pb.Ready{}}})
 			case "stalled Close":
 				go m.KickSession(id)
+			case "blocked Send":
+				kickDuringBlockedSend(t, s, stream)
 			case "concurrent kick, disconnect and EOF":
 				start := make(chan struct{})
 				var wg sync.WaitGroup
@@ -286,7 +333,7 @@ func TestWorkerSessionTeardown(t *testing.T) {
 			if m.GetWithToken(id, token) != nil || (s != nil && s.tokenDigest != nil) {
 				t.Fatal("capability survived worker release")
 			}
-			checkLifecycleReconnect(t, m, offer)
+			checkLifecycleReconnect(t, m, offer, id)
 			if m.KickSession(id) || releases.Load() != 1 || stream.closes.Load() != 1 {
 				t.Fatalf("quota releases=%d, worker closes=%d", releases.Load(), stream.closes.Load())
 			}
@@ -326,7 +373,7 @@ func TestWorkerSessionCreateRollback(t *testing.T) {
 			if stream.ctx.Err() == nil || stream.closes.Load() != 1 {
 				t.Fatalf("incomplete worker cleanup: context=%v closes=%d", stream.ctx.Err(), stream.closes.Load())
 			}
-			checkLifecycleReconnect(t, m, offer)
+			checkLifecycleReconnect(t, m, offer, sid)
 			// Signaling owns rollback when creation fails.
 			if releases.Load() != 0 {
 				t.Fatalf("failed create invoked the quota callback %d times", releases.Load())

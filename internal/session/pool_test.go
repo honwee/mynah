@@ -79,37 +79,19 @@ func TestAcquireReturnsNilWhenOnlyDrainingWorkersRemain(t *testing.T) {
 
 // Once the session ends, the drained worker leaves the pool.
 func TestReleaseReapsDrainedWorker(t *testing.T) {
-	drained := &Worker{Addr: "a", busy: "sess-4", draining: true, Client: nil}
-	keep := &Worker{Addr: "b", busy: "sess-5"}
-	m := &Manager{workers: []*Worker{drained, keep}}
+	m, _ := newLifecycleManager(t) // supplies a real, closeable gRPC client
+	drained := m.workers[0]
+	drained.busy, drained.draining = "sess-4", true
+	keep := &Worker{Addr: "b", busy: "sess-5", draining: true}
+	m.workers = append(m.workers, keep)
 
-	// reapDrainedLocked closes the client; nil would panic, so exercise the
-	// release path with a worker whose client is already absent by clearing
-	// busy through the same code path used in production.
-	defer func() {
-		if r := recover(); r != nil {
-			t.Fatalf("reaping a drained worker panicked: %v", r)
-		}
-	}()
-	m.mu.Lock()
-	for _, w := range m.workers {
-		if w.busy == "sess-4" {
-			w.busy = ""
-		}
-	}
-	// Simulate reap without a real gRPC client.
-	kept := m.workers[:0]
-	for _, w := range m.workers {
-		if w.draining && w.busy == "" {
-			continue
-		}
-		kept = append(kept, w)
-	}
-	m.workers = kept
-	m.mu.Unlock()
+	m.releaseWorker("sess-4")
 
-	if len(m.workers) != 1 || m.workers[0] != keep {
-		t.Fatalf("expected only the still-busy worker to remain, got %d", len(m.workers))
+	if drained.busy != "" {
+		t.Errorf("released worker still assigned to %q", drained.busy)
+	}
+	if len(m.workers) != 1 || m.workers[0] != keep || keep.busy != "sess-5" || !keep.draining {
+		t.Fatalf("expected only the still-busy draining worker to remain, got %+v", m.ListWorkers())
 	}
 }
 
@@ -160,10 +142,10 @@ func TestHasEngineDistinguishesBusyFromAbsent(t *testing.T) {
 
 func TestEngineFromDetailParsesBanners(t *testing.T) {
 	for banner, want := range map[string]string{
-		"musetalk 1.5 avatar engine":            "musetalk",
-		"flashhead avatar engine":               "flashhead",
+		"musetalk 1.5 avatar engine":              "musetalk",
+		"flashhead avatar engine":                 "flashhead",
 		"wav2lipLS avatar engine (face_size=384)": "wav2lipls",
-		"something unknown":                     "",
+		"something unknown":                       "",
 	} {
 		if got := EngineFromDetail(banner); got != want {
 			t.Errorf("EngineFromDetail(%q) = %q, want %q", banner, got, want)
