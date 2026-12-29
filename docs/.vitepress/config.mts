@@ -47,6 +47,7 @@ export default defineConfig({
             { text: 'Reference', items: [
               { text: 'Engine pool & capacity', link: '/design/avatar-engine-pool' },
               { text: 'Avatar bake pipeline', link: '/design/avatar-bake-pipeline' },
+              { text: 'VRM browser avatar prototype', link: '/design/vrm-browser-avatar-prototype' },
               { text: 'Compliance', link: '/compliance' },
               { text: 'FAQ', link: '/guide/faq' },
             ]},
@@ -91,6 +92,7 @@ export default defineConfig({
             { text: '参考', items: [
               { text: '引擎池与容量', link: '/design/avatar-engine-pool' },
               { text: '形象烘焙管线', link: '/design/avatar-bake-pipeline' },
+              { text: 'VRM 浏览器形象原型', link: '/design/vrm-browser-avatar-prototype' },
               { text: '合规', link: '/compliance' },
               { text: '常见问题', link: '/zh/guide/faq' },
             ]},

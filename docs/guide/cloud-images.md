@@ -53,7 +53,9 @@ Everyday: `mynahctl status | logs <service> | restart | password`; ports, GPU an
 
 ## Build it yourself (what the image does for you)
 
-On a fresh CUDA 12 / Ubuntu 22.04 instance:
+Before running `bootstrap.sh`, you can [pin SHA-256 hashes](https://github.com/honwee/mynah/blob/main/deploy/cloud/README.md#optional-sha-256-verification) for `cored`, the Luna/Nova presets, Miniconda and Ollama. Get each hash from a trusted source independent of the mirror and set the corresponding environment variable, such as `MYNAH_CORED_SHA256`. The script skips verification for downloads with an unset or empty pin.
+
+Run these commands on a fresh CUDA 12 / Ubuntu 22.04 instance.
 
 ```bash
 git clone https://github.com/honwee/mynah.git ~/mynah/src
@@ -61,8 +63,14 @@ bash ~/mynah/src/deploy/cloud/bootstrap.sh                    # add --llm bundle
 ~/mynah/mynahctl start
 ```
 
-`bootstrap.sh` installs system packages; downloads the `cored` release binary and the Luna/Nova preset clips; creates one conda env for every worker; installs PostgreSQL+pgvector from conda-forge and initialises it; clones FlashHead and downloads only the Lite weights (~8.4 GB, via hf-mirror); fetches SenseVoice from ModelScope; installs ollama; writes a self-signed certificate and `~/mynah/env`. Downloads go through China mirrors by default and the script resumes when re-run.
+`bootstrap.sh` installs system packages, downloads the `cored` release binary and the Luna/Nova preset clips, and creates a shared conda environment for the workers. It installs and initialises PostgreSQL with pgvector from conda-forge, clones FlashHead and downloads only the Lite weights (~8.4 GB, via hf-mirror). It also fetches SenseVoice from ModelScope, installs Ollama and writes a self-signed certificate and `~/mynah/env`. Downloads go through China mirrors by default and the script resumes when re-run.
+
+::: warning Before capturing an image
+Use a disposable instance. `prepare-image` deletes the PostgreSQL cluster and TLS keys. By default, all clones inherit the same database password.
+
+Follow the [image capture checks](https://github.com/honwee/mynah/blob/main/deploy/cloud/README.md#preparing-an-image-for-capture) for `mynahctl prepare-image --defer-db-init` so each clone generates its own password on first start. Older versions of `mynahctl` can silently ignore the flag. Keep services stopped and capture the image only after all checks pass.
+:::
 
 ## Using the instance as the GPU for a laptop
 
-You can also run only the avatar worker there and keep `cored` and the console on your own machine: forward 9421 (the FlashHead worker's gRPC port) and set `AVATAR_ADDR=127.0.0.1:9421` locally. See [Quickstart, path C](./quickstart#path-c-no-gpu).
+You can also run only the avatar worker there and keep `cored` and the console on your own machine. Forward 9421 (the FlashHead worker's gRPC port) and set `AVATAR_ADDR=127.0.0.1:9421` locally. See the [remote worker quickstart](./quickstart#path-c-no-gpu).

@@ -15,14 +15,37 @@ reproduction and the deployment shape (compose / bare-process, which engines).
 
 ## Deployment model & what to know before exposing anything
 
-cored has **two HTTP surfaces** with different trust levels:
+cored has **two HTTP surfaces** with different trust levels.
 
-| Surface | Default bind | Auth | Notes |
+| Surface | Standalone HTTP default | Auth | Notes |
 |---|---|---|---|
-| Visitor (`/offer`, `/human`, `/interrupt_talk`, `/channel/*`) | `:8020` / `:8443` | optional session tokens for controls, separate channel admission rules | worker-backed offers consume GPU capacity |
-| Admin (`/api/v1/*`, console) | `127.0.0.1:9080` | Bearer JWT | binds loopback by default — keep it that way, or front with your own TLS + network controls |
+| Visitor (`/offer`, `/human`, `/interrupt_talk`, `/channel/*`) | `:8020` | optional session tokens for controls, separate channel admission rules | worker-backed offers consume GPU capacity |
+| Admin (`/api/v1/*`, console) | `127.0.0.1:9080` with `--db` | Bearer JWT | keep admin HTTP on loopback |
 
-Hardening notes:
+### TLS
+
+Standalone `cored` serves HTTP only by default. Set `--tls-listen=:8443` to
+add visitor HTTPS on port 8443. Admin HTTPS has a separate
+`--admin-tls-listen` setting. HTTP stays active, so keep its ports private.
+Both HTTPS listeners use `--tls-cert` and `--tls-key` (by default
+`cored.crt` and `cored.key` in the working directory). If either file is
+missing, cored tries to write a new self-signed pair.
+
+Both Compose stacks enable visitor HTTPS and mount the repository's `tls/`
+directory read-only. **Prepare the certificate and key on the host before
+startup.**
+
+| Stack | Visitor HTTP | Visitor HTTPS | Default certificate setup |
+|---|---|---|---|
+| Dev | `:8050` | `:8455` | Run [`bash deploy/compose/init-dev-tls.sh`](deploy/compose/README.md#configure-and-initialize-dev-tls) from the repository root for a self-signed `tls/cored.crt` and `tls/cored.key` pair. |
+| Full | `:8020` | `:8443` | Install a [trusted certificate](docs/guide/deploy.md#tls) at `tls/server.fullchain.crt` and its key at `tls/server.key`. |
+
+Browser microphone access requires a secure origin. Use self-signed
+certificates only for local testing. Full Compose also serves admin HTTPS
+on `:9443` by default with the same certificate as the visitor API. Restrict
+that port to your admin network.
+
+### Hardening notes
 
 - **Pin cloud bootstrap downloads.** Bootstrap runs as root. Set the
   [optional SHA-256 pins](deploy/cloud/README.md#optional-sha-256-verification)
@@ -99,12 +122,11 @@ Hardening notes:
   channels enforce `max_concurrent`. For a public internet deployment, put
   cored behind your own gateway/WAF and use **published channels** (token /
   allowed-domain / CIDR) rather than exposing the raw `/offer` route.
-- **Uploads** (training video, voice reference, motion video) are size-capped,
-  streamed to disk (never buffered in RAM), and require an explicit `consent`
-  field; see `docs/compliance.md`.
-- TLS: cored self-signs `tls/cored.{crt,key}` if absent — fine for LAN
-  testing, replace with real certificates for anything user-facing (mic
-  capture requires a secure origin anyway).
+- **Uploads** for training, motion extraction and voice cloning require a
+  nonempty [`consent` field](docs/compliance.md). Training and motion handlers
+  stream video to temporary files. Voice cloning reads up to five reference
+  clips (20 MiB each) into memory and re-encodes the multipart request in a
+  `bytes.Buffer` before sending it to the TTS service.
 
 ## Admin token revocation
 

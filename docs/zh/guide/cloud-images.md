@@ -53,7 +53,9 @@ WebRTC 默认走 UDP，SSH 隧道只能转发 TCP。镜像里的 cored 以 `--ic
 
 ## 自己做一个（镜像替你做的事）
 
-在一台 CUDA 12 / Ubuntu 22.04 的新实例上：
+运行 `bootstrap.sh` 前，可为 `cored`、Luna/Nova 预设包、Miniconda 和 Ollama 分别[指定 SHA-256 校验值](https://github.com/honwee/mynah/blob/main/deploy/cloud/README.md#optional-sha-256-verification)。请从独立于下载镜像站的可信来源获取校验值，并设置对应的环境变量，如 `MYNAH_CORED_SHA256`。变量未设置或值为空时，脚本会跳过对应文件的校验。
+
+在一台 CUDA 12 / Ubuntu 22.04 的新实例上执行以下命令。
 
 ```bash
 git clone https://github.com/honwee/mynah.git ~/mynah/src      # 国内可用 https://gitcode.com/honwee/mynah
@@ -61,8 +63,14 @@ bash ~/mynah/src/deploy/cloud/bootstrap.sh                    # UCloud 等大盘
 ~/mynah/mynahctl start
 ```
 
-`bootstrap.sh` 做的事：装系统包；下载 `cored` 发布二进制与 Luna/Nova 预设包；建一个 conda 环境装下全部 worker；用 conda-forge 装 PostgreSQL+pgvector 并初始化；克隆 FlashHead 并只下载 Lite 权重（约 8.4 GB，走 hf-mirror）；下载 SenseVoice（ModelScope）；装 ollama；生成自签证书和 `~/mynah/env`。所有下载都走国内镜像，可重复执行续传。
+`bootstrap.sh` 会安装系统包，下载 `cored` 发布二进制与 Luna/Nova 预设包，并为全部 worker 创建一个共享的 conda 环境。脚本通过 conda-forge 安装 PostgreSQL 和 pgvector 并初始化数据库，克隆 FlashHead 并只下载 Lite 权重（约 8.4 GB，走 hf-mirror）。脚本还会从 ModelScope 下载 SenseVoice，安装 Ollama，生成自签证书和 `~/mynah/env`。下载默认使用国内镜像，可重新运行脚本继续安装。
+
+::: warning 保存镜像前
+请仅在专门用于制作镜像的临时实例上操作。`prepare-image` 会删除 PostgreSQL 集群和 TLS 密钥。默认情况下，所有克隆实例都继承同一个数据库密码。
+
+请按[制作镜像前的检查步骤](https://github.com/honwee/mynah/blob/main/deploy/cloud/README.md#preparing-an-image-for-capture)执行 `mynahctl prepare-image --defer-db-init`，让每个克隆实例在首次启动时生成独立的数据库密码。旧版 `mynahctl` 可能会忽略该参数且不报错。所有检查通过后再保存镜像，期间不要重启服务。
+:::
 
 ## 把实例当成笔记本的 GPU
 
-也可以只用实例跑形象 worker，`cored` 和控制台放自己机器上：隧道转发 9421（FlashHead worker 的 gRPC 端口），本地 `AVATAR_ADDR=127.0.0.1:9421`。见 [快速开始 · 路径 C](./quickstart#路径-c-没有-gpu)。
+也可以只用实例跑形象 worker，`cored` 和控制台放自己机器上。用隧道转发 9421（FlashHead worker 的 gRPC 端口），在本地设置 `AVATAR_ADDR=127.0.0.1:9421`。见[快速开始 · 远程形象 worker](./quickstart#路线-c-无显卡)。

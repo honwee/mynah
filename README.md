@@ -234,9 +234,13 @@ Measured on the public demo host (one RTX 4090, Qwen realtime brain, two engine 
 
 ## Integration / API
 
-Standalone `cored` listens on HTTP `:8020` by default. HTTPS is optional
-(`--tls-listen`). For the standard video page at `/channel/{slug}` or the
-browser SDK, see [Embed](docs/guide/embed.md). Channel routes require `--db`.
+Standalone `cored` serves the visitor API over HTTP `:8020` by default.
+Set `--tls-listen` to add HTTPS. The default HTTP/HTTPS ports are `8050`/`8455`
+in dev Compose and `8020`/`8443` in full Compose. Both mount `tls/` read-only,
+so [prepare the certificate and key](docs/guide/deploy.md) on the host before startup.
+
+For the standard video page at `/channel/{slug}` or the browser SDK, see
+[Embed](docs/guide/embed.md). Channel routes require `--db`.
 
 | Request | JSON body | Purpose |
 |---|---|---|

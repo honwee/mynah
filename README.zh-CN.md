@@ -180,7 +180,9 @@ worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙�
 
 ## 接入 / API
 
-单独运行 `cored` 时默认监听 HTTP `:8020`，可用 `--tls-listen` 开启 HTTPS。标准视频访客页 `/channel/{slug}` 和浏览器 SDK 的用法见[嵌入指南](docs/zh/guide/embed.md)。频道路由需要 `--db`。
+单独运行 `cored` 时，访客 API 默认监听 HTTP `:8020`，可用 `--tls-listen` 同时开启 HTTPS。开发版 Compose 的访客 HTTP/HTTPS 端口默认为 `8050`/`8455`，完整版为 `8020`/`8443`。两套 Compose 都以只读方式挂载 `tls/`，启动前请先在宿主机上[准备证书和密钥](docs/zh/guide/deploy.md)。
+
+标准视频访客页 `/channel/{slug}` 和浏览器 SDK 的用法见[嵌入指南](docs/zh/guide/embed.md)。频道路由需要 `--db`。
 
 | 请求 | JSON 请求体 | 作用 |
 |---|---|---|
