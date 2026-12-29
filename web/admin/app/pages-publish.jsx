@@ -116,9 +116,9 @@ function warnNoIdle(list, avatarId, toast) {
   }
 }
 
-/* 数字人字段：音色（写入冻结快照）+ 形象（企业版占位）。发布/编辑共用。
+/* 数字人字段：音色 + 形象。发布/编辑共用，未传 setAvatarId 时只显示音色。
    brainMode="qwen" 时音色是 Qwen 云端音色 id（本地音色列表不适用，改为文本输入）。 */
-function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAvatarId, avatarList, audioOnly }) {
+function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAvatarId, avatarList, editing }) {
   return (
     <React.Fragment>
       {brainMode === "qwen" ? (
@@ -136,11 +136,13 @@ function AvatarVoiceFields({ voices, voice, setVoice, brainMode, avatarId, setAv
           </select>
         </Field>
       )}
-      {!audioOnly && <Field label={t("数字人形象")}
-        help={t("发布后这张脸就固定了，不随「配置中心」的全局形象切换而变。烘焙形象只能由对应引擎渲染，绑定后该频道只会派发到跑着该引擎的 worker。")}>
+      {setAvatarId && <Field label={t("数字人形象")}
+        help={editing
+          ? t("选择「跟随全局设置」可解除绑定，新会话将使用最新的全局形象。切换形象时请留意对应引擎的并发配额。")
+          : t("发布时会固定所选形象，之后修改全局形象不影响本频道。")}>
         <select className="select" style={{ maxWidth: 360 }} value={avatarId || ""}
           onChange={(e) => setAvatarId(e.target.value)}>
-          <option value="">{t("跟随全局设置")}</option>
+          <option value="">{editing ? t("跟随全局设置") : t("使用发布时的全局形象")}</option>
           {(avatarList || []).map((a) => (
             <option key={a.id} value={a.id}>
               {a.name + (a.engine ? "（" + a.engine + "）" : "")}
@@ -264,19 +266,22 @@ function PublishModal({ onClose, onSaved }) {
   );
 }
 
-/* 编辑频道设置（不含配置快照；配置变更走「重新发布」）*/
-function ChannelSettingsModal({ ch, onClose, onSaved }) {
+/* 编辑频道设置。快照只允许修改音色与已启用编辑的形象。 */
+function ChannelSettingsModal({ ch, features, onClose, onSaved }) {
   const [name, setName] = React.useState(ch.name);
-  // Avatar binding: seeded from the channel's frozen value so reopening the
-  // dialog shows what is actually bound, not a blank.
-  const [avatarId, setAvatarId] = React.useState(ch.avatar || "");
+  const canEditAvatar = !ch.audio_only && features?.features?.channel_avatar_edit === true;
+  const boundAvatar = (ch.avatar || "").trim();
+  const [avatarId, setAvatarId] = React.useState(boundAvatar);
   const [avatarList, setAvatarList] = React.useState([]);
   React.useEffect(() => {
-    if (ch.audio_only) return;
+    if (!canEditAvatar) return;
     let alive = true;
     PL.avatars().then((l) => { if (alive) setAvatarList(l || []); }).catch(() => {});
     return () => { alive = false; };
-  }, [ch.audio_only]);
+  }, [canEditAvatar]);
+  // Keep an existing binding visible even while the catalog loads or if it disappeared.
+  const options = boundAvatar && !avatarList.some((a) => a.id === boundAvatar)
+    ? [{ id: boundAvatar, name: boundAvatar }, ...avatarList] : avatarList;
   const [mode, setMode] = React.useState(ch.access_mode);
   const [domains, setDomains] = React.useState((ch.domains || []).join("\n"));
   const [cidrs, setCidrs] = React.useState((ch.cidrs || []).join("\n"));
@@ -301,18 +306,19 @@ function ChannelSettingsModal({ ch, onClose, onSaved }) {
     if (!name.trim()) { setError(t("请输入频道名称")); return; }
     setBusy(true); setError(null);
     try {
-      await PL.channelPatch(ch.id, {
+      const patch = {
         name: name.trim(), access_mode: mode,
         domains: linesToList(domains), cidrs: linesToList(cidrs),
         max_concurrent: Math.max(1, parseInt(maxc, 10) || 1),
-        voice: voice,
         description: desc.trim(), suggested_questions: linesToList(suggestions),
         brand_name: brand.trim(), brand_logo: logo.trim(), bg_image: bg.trim(), theme_color: theme.trim(), avatar_preview: avatar.trim(),
-        avatar: avatarId,
-      });
-      // Warm the newly bound avatar so the next visitor doesn't pay the ~15s
-      // load. Non-blocking for the save itself: the binding is already stored.
-      if (!ch.audio_only && avatarId) {
+      };
+      // Resubmitting a local voice refreshes its seed from the live settings.
+      if (!canEditAvatar || voice !== (ch.voice || "")) patch.voice = voice;
+      // Omission preserves the frozen binding. An explicit empty string clears it.
+      if (canEditAvatar && avatarId !== boundAvatar) patch.avatar = avatarId;
+      await PL.channelPatch(ch.id, patch);
+      if (patch.avatar) {
         try {
           const pre = await PL.avatarPreload(avatarId);
           if (pre && pre.warning) toast.warn(t(pre.warning));
@@ -340,12 +346,14 @@ function ChannelSettingsModal({ ch, onClose, onSaved }) {
         <input className="input" value={name} autoFocus onChange={(e) => { setName(e.target.value); setError(null); }} />
       </Field>
       <div className="divider-label">{t("数字人")}</div>
-      <AvatarVoiceFields voices={voices} voice={voice} setVoice={setVoice} brainMode={ch.brain_mode || ""} audioOnly={ch.audio_only}
-        avatarId={avatarId} setAvatarId={setAvatarId} avatarList={avatarList} />
+      <AvatarVoiceFields voices={voices} voice={voice} setVoice={setVoice} brainMode={ch.brain_mode || ""} editing
+        avatarId={avatarId} setAvatarId={canEditAvatar ? setAvatarId : undefined} avatarList={options} />
       <AccessFields mode={mode} setMode={setMode} domains={domains} setDomains={setDomains} cidrs={cidrs} setCidrs={setCidrs} maxc={maxc} setMaxc={setMaxc} quota={quota} audioOnly={ch.audio_only} />
       <div className="divider-label">{t("访客页展示")}</div>
       <DisplayFields desc={desc} setDesc={setDesc} suggestions={suggestions} setSuggestions={setSuggestions} brand={brand} setBrand={setBrand} logo={logo} setLogo={setLogo} bg={bg} setBg={setBg} theme={theme} setTheme={setTheme} avatar={avatar} setAvatar={setAvatar} />
-      <div className="muted small">{t("改音色即时生效（版本 +1，新接入访客生效）；如需更新人设/知识库，请在频道行点「重新发布」以冻结最新配置。")}</div>
+      <div className="muted small">{canEditAvatar
+        ? t("修改音色或形象后，版本号加 1，仅对新会话生效。如需更新人设或知识库，请点「重新发布」。")
+        : t("改音色即时生效（版本 +1，新接入访客生效）；如需更新人设/知识库，请在频道行点「重新发布」以冻结最新配置。")}</div>
     </Modal>
   );
 }
@@ -431,7 +439,7 @@ function SwapModal({ target, msg, channels, quota, busy, onSwap, onClose }) {
   );
 }
 
-function PublishPage({ navigate }) {
+function PublishPage({ navigate, features }) {
   const [chs, setChs] = React.useState(null);
   const [sys, setSys] = React.useState(null);
   const [error, setError] = React.useState(null);
@@ -612,7 +620,7 @@ function PublishPage({ navigate }) {
         )}
 
       {modal === "publish" ? <PublishModal onClose={() => setModal(null)} onSaved={() => { setModal(null); load(true); }} /> : null}
-      {modal && modal.edit ? <ChannelSettingsModal ch={modal.edit} onClose={() => setModal(null)} onSaved={() => { setModal(null); load(true); }} /> : null}
+      {modal && modal.edit ? <ChannelSettingsModal ch={modal.edit} features={features} onClose={() => setModal(null)} onSaved={() => { setModal(null); load(true); }} /> : null}
       {swap ? (
         <SwapModal target={swap.ch} msg={swap.msg} channels={chs} quota={quotaInfo} busy={swapBusy}
           onSwap={doSwap} onClose={() => setSwap(null)} />

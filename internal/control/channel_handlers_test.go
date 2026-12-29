@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -15,8 +16,11 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pion/webrtc/v4"
 
+	"mynah/core"
+	"mynah/internal/avatarcatalog"
 	"mynah/internal/channel"
 	"mynah/internal/clientfactory"
+	"mynah/internal/config"
 	"mynah/internal/session"
 	"mynah/internal/signaling"
 	"mynah/internal/store"
@@ -73,6 +77,213 @@ func patchChannel(s *Server, body string) *httptest.ResponseRecorder {
 	rec := httptest.NewRecorder()
 	s.handleChannelUpdate(rec, req)
 	return rec
+}
+
+func avatarChannelServer(t *testing.T) *Server {
+	t.Helper()
+	s := channelTestServer(t)
+	prev := avatarcatalog.BakedAvatars()
+	avatarcatalog.SetBaked([]avatarcatalog.Baked{
+		{ID: "bake:guide", Name: "guide", Engine: "musetalk", Path: "/bakes/guide"},
+	})
+	t.Cleanup(func() { avatarcatalog.SetBaked(prev) })
+	s.deps.AllowChannelAvatarEdit = true
+	s.deps.ResolveAvatarSource = func(id string) string { return avatarcatalog.ResolveAny(id, "/assets") }
+	var err error
+	s.deps.Config, err = config.NewManager(t.Context(), nil, map[string]json.RawMessage{
+		"avatar": json.RawMessage(`{"current":"f"}`),
+		"tts":    json.RawMessage(`{"voice_seeds":{"reader":42}}`),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.deps.Channels, err = channel.NewRegistry(t.Context(), s.deps.DB, clientfactory.Deps{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.deps.DB.Pool.Exec(t.Context(), `
+		UPDATE channels SET slug='guide', name='Guide', max_concurrent=2,
+			access_mode='token', access_token='original', brand_name='Museum', brand_logo='/logo.png',
+			config='{"avatar":"bake:guide","brain":{"mode":"local"},"tts":{"voice":"old","seed":7,"extra":true},
+				"llm":{"system_prompt":"Explain the exhibits"},"greeting":"Welcome",
+				"rag":{"enabled":true,"top_k":9}}'`); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func resolveGuide(t *testing.T, s *Server) (*channel.Channel, *session.ClientBundle) {
+	t.Helper()
+	ch, err := s.deps.Channels.Resolve(t.Context(), "guide")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := s.deps.Channels.Bundle(t.Context(), ch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ch, b
+}
+
+func expectChannelPatch(t *testing.T, s *Server, body string, want int) {
+	t.Helper()
+	if rec := patchChannel(s, body); rec.Code != want {
+		t.Fatalf("PATCH %s returned %d, want %d: %s", body, rec.Code, want, rec.Body)
+	}
+}
+
+func TestChannelAvatarPatch(t *testing.T) {
+	s := avatarChannelServer(t)
+	before, active := resolveGuide(t, s)
+	s.deps.AllowChannelAvatarEdit = false
+	expectChannelPatch(t, s, `{"avatar":"f"}`, 200)
+	expectChannelPatch(t, s, `{"avatar":{"ignored":true},"name":"Edited"}`, 200)
+	want := *before
+	want.Name = "Edited"
+	if got, b := resolveGuide(t, s); !reflect.DeepEqual(*got, want) || b != active {
+		t.Fatal("feature disabled: expected only the name to change")
+	}
+
+	s.deps.AllowChannelAvatarEdit = true
+	const edit = `{"avatar":" f ","voice":"reader","access_mode":"token"}`
+	expectChannelPatch(t, s, edit, 200)
+	want.Version++
+	want.Snapshot.Avatar = "f"
+	want.Snapshot.TTS.Voice, want.Snapshot.TTS.Seed = "reader", 42
+	after, next := resolveGuide(t, s)
+	if !reflect.DeepEqual(*after, want) {
+		t.Fatal("expected only avatar, voice, seed and one version bump to change")
+	}
+	var extra bool
+	if err := s.deps.DB.Pool.QueryRow(t.Context(), "SELECT config->'tts'->'extra' FROM channels").Scan(&extra); err != nil || !extra {
+		t.Fatalf("lost unknown frozen field: %v", err)
+	}
+	if next == active || next.Avatar != "f" || next.Engine != "flashhead" || next.TTS.Voice != "reader" ||
+		active.Avatar != "bake:guide" || active.Engine != "musetalk" || active.TTS.Voice != "old" {
+		t.Fatal("expected the new appearance and voice only on the next bundle")
+	}
+	expectChannelPatch(t, s, edit, 200)
+	if got, b := resolveGuide(t, s); got.Version != want.Version || b != next {
+		t.Fatal("identical PATCH bumped version or invalidated the bundle")
+	}
+}
+
+func TestChannelAvatarStaleSave(t *testing.T) {
+	s := avatarChannelServer(t)
+	// Interleave a second edit between the first read and write. A stale
+	// quota decision must never commit with the newer allocation.
+	s.deps.ResolveAvatarSource = func(id string) string {
+		expectChannelPatch(t, s, `{"max_concurrent":1,"name":"Newer"}`, 200)
+		return "/assets/portrait"
+	}
+	expectChannelPatch(t, s, `{"avatar":"f","voice":"reader","name":"Stale"}`, 409)
+	ch, _ := resolveGuide(t, s)
+	if ch.Name != "Newer" || ch.MaxConcurrent != 1 || ch.Version != 1 || ch.Snapshot.Avatar != "bake:guide" {
+		t.Fatal("stale avatar edit overwrote a concurrent save")
+	}
+}
+
+func TestChannelAvatarPatchAudioOnly(t *testing.T) {
+	s := channelTestServer(t)
+	s.deps.AllowChannelAvatarEdit = true
+	expectChannelPatch(t, s, `{"avatar":"bake:missing","name":"Edited"}`, 200)
+	var ok bool
+	if err := s.deps.DB.Pool.QueryRow(t.Context(), `
+		SELECT name='Edited' AND version=1 AND config='{"audio_only":true}' FROM channels`).Scan(&ok); err != nil || !ok {
+		t.Fatalf("expected audio-only PATCH to update only metadata, err=%v", err)
+	}
+}
+
+func storedChannel(t *testing.T, s *Server) string {
+	t.Helper()
+	var row string
+	if err := s.deps.DB.Pool.QueryRow(t.Context(), "SELECT to_jsonb(c)::text FROM channels c WHERE id=1").Scan(&row); err != nil {
+		t.Fatal(err)
+	}
+	return row
+}
+
+func TestChannelAvatarPatchRollback(t *testing.T) {
+	s := avatarChannelServer(t)
+	if _, err := s.deps.DB.Pool.Exec(t.Context(), `ALTER TABLE channels ADD CHECK (config->>'avatar' <> 'f')`); err != nil {
+		t.Fatal(err)
+	}
+	before := storedChannel(t, s)
+	_, active := resolveGuide(t, s)
+	expectChannelPatch(t, s, `{"avatar":"bake:missing","access_mode":"public","name":"Invalid","voice":"reader"}`, 400)
+	if got := storedChannel(t, s); got != before {
+		t.Fatal("invalid avatar partially saved the PATCH")
+	}
+	rec := patchChannel(s, `{"avatar":"f","access_mode":"public","name":"Rejected","voice":"reader"}`)
+	if rec.Code < 400 || storedChannel(t, s) != before {
+		t.Fatalf("constraint violation returned %d or partially saved the PATCH", rec.Code)
+	}
+	if _, b := resolveGuide(t, s); b != active {
+		t.Fatal("failed PATCH invalidated the bundle")
+	}
+}
+
+type mixedChannelPool struct{ stubSessions }
+
+func (mixedChannelPool) ListWorkers() []core.WorkerInfo {
+	return []core.WorkerInfo{{Detail: "MuseTalk"}, {Detail: "MuseTalk"}, {Detail: "FlashHead"}}
+}
+
+func TestChannelAvatarQuota(t *testing.T) {
+	s := avatarChannelServer(t)
+	s.deps.Sessions = mixedChannelPool{}
+	before := storedChannel(t, s)
+	// Both the explicit portrait and the live fallback need the single FlashHead worker.
+	expectChannelPatch(t, s, `{"avatar":"f","name":"Rejected"}`, 409)
+	expectChannelPatch(t, s, `{"avatar":"  ","max_concurrent":2}`, 409)
+	req := httptest.NewRequest("POST", "/api/v1/channels/1/republish", strings.NewReader(`{"avatar":"f"}`))
+	req.SetPathValue("id", "1")
+	rec := httptest.NewRecorder()
+	s.handleChannelRepublish(rec, req)
+	if rec.Code != 409 || storedChannel(t, s) != before {
+		t.Fatalf("republish returned %d or rejected edits changed the channel", rec.Code)
+	}
+	// Even a reduction to two slots can't fit on the target worker.
+	if _, err := s.deps.DB.Pool.Exec(t.Context(), "UPDATE channels SET max_concurrent=3"); err != nil {
+		t.Fatal(err)
+	}
+	expectChannelPatch(t, s, `{"avatar":"nova","max_concurrent":2}`, 409)
+	expectChannelPatch(t, s, `{"max_concurrent":2}`, 200)
+
+	// A disabled channel holds no slots. Re-enable against the proposed binding,
+	// including a clear that follows the global portrait.
+	expectChannelPatch(t, s, `{"enabled":false}`, 200)
+	expectChannelPatch(t, s, `{"avatar":"f"}`, 200)
+	expectChannelPatch(t, s, `{"enabled":true}`, 409)
+	expectChannelPatch(t, s, `{"enabled":true,"avatar":"bake:guide"}`, 200)
+	expectChannelPatch(t, s, `{"enabled":false}`, 200)
+	expectChannelPatch(t, s, `{"enabled":true,"avatar":""}`, 409)
+	expectChannelPatch(t, s, `{"enabled":true}`, 200)
+	expectChannelPatch(t, s, `{"avatar":"  ","max_concurrent":1}`, 200)
+	if ch, _ := resolveGuide(t, s); ch.Snapshot.Avatar != "" || ch.MaxConcurrent != 1 {
+		t.Fatal("expected a cleared binding and one slot")
+	}
+}
+
+func TestChannelAvatarLegacyRepublishQuota(t *testing.T) {
+	s := avatarChannelServer(t)
+	s.deps.Sessions = mixedChannelPool{}
+	s.deps.AllowChannelAvatarEdit = false
+	// Legacy republish checks the stored MuseTalk allocation. Preserve that
+	// behavior even though the resulting FlashHead allocation is too large.
+	req := httptest.NewRequest("POST", "/api/v1/channels/1/republish", strings.NewReader(`{"avatar":"f"}`))
+	req.SetPathValue("id", "1")
+	rec := httptest.NewRecorder()
+	s.handleChannelRepublish(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("legacy republish returned %d: %s", rec.Code, rec.Body)
+	}
+	s.deps.AllowChannelAvatarEdit = true
+	// An existing over-allocation must not block a same-engine edit.
+	expectChannelPatch(t, s, `{"avatar":"nova","max_concurrent":2}`, 200)
+	if ch, _ := resolveGuide(t, s); ch.Snapshot.Avatar != "nova" || ch.Version != 3 {
+		t.Fatal("same-engine edit was not persisted")
+	}
 }
 
 func TestChannelAccessModeInvalid(t *testing.T) {

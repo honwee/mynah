@@ -9,6 +9,7 @@ const SCENARIO_MAP = {
 };
 const TWEAK_DEFAULTS = /*EDITMODE-BEGIN*/{
   "scenario": "正常运行",
+  "channelAvatarEdit": false,
   "forceChange": false
 }/*EDITMODE-END*/;
 
@@ -212,6 +213,7 @@ function App() {
   /* 让 Mock 后端同步读到演示场景（渲染期同步写入） */
   window.__plTweaks = {
     scenario: SCENARIO_MAP[tweaks.scenario] || "normal",
+    channelAvatarEdit: tweaks.channelAvatarEdit,
     forceChange: !!tweaks.forceChange,
   };
 
@@ -253,14 +255,14 @@ function AppInner({ tweaks, setTweak, lang, setLang, theme, setTheme }) {
     });
   }
 
-  /* 版本与能力开关：登录后拉一次，驱动侧边栏企业版入口与版本标识
-     （演示面板切换企业版时重新拉取） */
+  /* 登录后读取能力开关，演示面板切换频道形象编辑时重新拉取。 */
   React.useEffect(() => {
+    setFeatures(null);
     if (!authed || mustChange) return;
     let alive = true;
     PL.features().then((f) => { if (alive) setFeatures(f); }).catch(() => { /* 拉不到则保持 OSS 默认展示 */ });
     return () => { alive = false; };
-  }, [authed, mustChange]);
+  }, [authed, mustChange, tweaks.channelAvatarEdit]);
 
   /* 401 全局拦截 */
   React.useEffect(() => {
@@ -326,7 +328,7 @@ function AppInner({ tweaks, setTweak, lang, setLang, theme, setTheme }) {
     else if (kbDetail) page = <KbDetailPage key={kbDetail[1]} kbId={+kbDetail[1]} navigate={navigate} />;
     else if (route.startsWith("/kb")) page = <KbPage tab="list" navigate={navigate} />;
     else if (route.startsWith("/playground")) page = <PlaygroundView navigate={navigate} />;
-    else if (route.startsWith("/publish")) page = <PublishPage navigate={navigate} />;
+    else if (route.startsWith("/publish")) page = <PublishPage navigate={navigate} features={features} />;
     else if (route.startsWith("/voices")) page = <VoicesPage navigate={navigate} features={features} />;
     else if (route.startsWith("/config")) page = <ConfigPage tab={(route.split("/")[2] || "llm")} navigate={navigate} onRestartRequired={handleRestartRequired} />;
     else if (route.startsWith("/sessions")) page = <SessionsPage />;
@@ -390,6 +392,7 @@ function DemoTweaks({ tweaks, setTweak, toast }) {
         options={["正常运行", "部分组件异常", "高负载（多会话）", "空数据（新部署）", "管理服务不可达"]}
         onChange={(v) => { setTweak("scenario", v); toast.ok("场景已切换：" + v); }} />
       <TweakToggle label="首次登录强制改密" value={tweaks.forceChange} onChange={(v) => setTweak("forceChange", v)} />
+      {PL.mode() === "mock" && <TweakToggle label="允许编辑频道形象" value={tweaks.channelAvatarEdit} onChange={(v) => setTweak("channelAvatarEdit", v)} />}
       <TweakButton label="模拟登录过期（下次请求 401）" onClick={() => { window.PLMock.expireSession(); toast.warn("下一个请求将返回 401"); }} />
       <TweakButton label="重置演示数据" onClick={() => { window.PLMock.reset(); toast.ok("演示数据已重置"); setTimeout(() => location.reload(), 600); }} />
     </TweaksPanel>

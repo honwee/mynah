@@ -31,6 +31,9 @@ type Deps struct {
 	Sessions core.SessionAdmin    // may be nil until wired (P4-6)
 	Reranker func() core.Reranker // live reranker getter (rerank config applies hot); nil func or nil return = vector order only
 	Channels *channel.Registry    // published-channel registry; nil = publish disabled (no --db)
+	// AllowChannelAvatarEdit opts into PATCH avatar edits and checks quota
+	// against the proposed binding on both PATCH and republish.
+	AllowChannelAvatarEdit bool
 	// Supervisor exposes local component lifecycle (TTS/ASR/avatar workers) to
 	// the console. nil = the services panel and its routes don't exist, which
 	// is the right default on a host without a reachable Docker socket.

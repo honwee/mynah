@@ -106,6 +106,7 @@ func Main(opts Options) {
 		dbDSN           = flag.String("db", "", "Postgres DSN (e.g. postgres://user:pass@127.0.0.1:5432/mynah); enables the admin/control plane and RAG. Empty = P3 behavior")
 		adminListen     = flag.String("admin-listen", "127.0.0.1:9080", "admin API listen address (requires --db); bind 0.0.0.0:9080 to expose remotely")
 		adminWeb        = flag.String("admin-web", "", "serve a static admin-console build on the admin listener (same-origin, no CORS needed); empty = API only")
+		allowAvatarEdit = flag.Bool("allow-channel-avatar-edit", false, "allow the admin API to change a channel's avatar without republishing its frozen config")
 		dockerSocket    = flag.String("docker-socket", "/var/run/docker.sock", "Docker Engine API socket used for console start/stop of the local components (TTS/ASR/avatar workers). Empty = service control disabled. NOTE: the socket is root-equivalent on the host; cored only ever touches its own allowlisted container names")
 		mtModelsDir     = flag.String("musetalk-models-dir", "", "MuseTalk weights dir on the HOST (console engine-switch only; scaling an existing pool clones a live worker instead)")
 		mtRepoDir       = flag.String("musetalk-repo", "", "MuseTalk upstream repo dir on the HOST")
@@ -824,16 +825,17 @@ func Main(opts Options) {
 
 		workerBind := os.Getenv("MYNAH_WORKER_BIND")
 		ctrl := control.New(control.Deps{
-			Auth:          authProvider,
-			DB:            db,
-			Config:        cfgMgr,
-			Ingester:      ingester,
-			Sessions:      mgr,
-			Reranker:      getReranker,
-			Channels:      chReg,
-			Supervisor:    localSupervisor,
-			RescanAvatars: rescanAvatars,
-			AvatarBaker:   avatarBaker,
+			Auth:                   authProvider,
+			DB:                     db,
+			Config:                 cfgMgr,
+			Ingester:               ingester,
+			Sessions:               mgr,
+			Reranker:               getReranker,
+			Channels:               chReg,
+			AllowChannelAvatarEdit: *allowAvatarEdit,
+			Supervisor:             localSupervisor,
+			RescanAvatars:          rescanAvatars,
+			AvatarBaker:            avatarBaker,
 			EngineMaterial: map[string]avatarengine.Material{
 				"musetalk": {
 					ModelsDir: *mtModelsDir, RepoDir: *mtRepoDir, AvatarDir: *mtAvatarDir,

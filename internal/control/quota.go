@@ -41,10 +41,22 @@ type quotaOverride struct {
 	ID int64
 	// MaxConcurrent is the allocation it is asking for.
 	MaxConcurrent int
-	// Avatar is its frozen avatar id, consulted only when ID == 0. For an
-	// existing channel the stored avatar is authoritative — the edit paths that
-	// touch concurrency never change the avatar.
+	// Avatar is the proposed frozen ID. With avatar editing enabled, callers
+	// supply it even on re-enable, and "" explicitly selects the global fallback.
 	Avatar string
+}
+
+// avatarForDemand uses the stored avatar from an enabled row when available
+// in legacy mode. A nil stored value means the row was absent from that query.
+func (o quotaOverride) avatarForDemand(stored *string, allowEdit bool) (avatar string, loadStored bool) {
+	if allowEdit || o.ID == 0 {
+		return o.Avatar, false
+	}
+	if stored != nil {
+		return *stored, false
+	}
+	// Legacy re-enable omits the avatar, so fetch it only in that case.
+	return o.Avatar, o.Avatar == ""
 }
 
 // channelDemand is one enabled channel's claim on the pool.
@@ -72,10 +84,6 @@ func (s *Server) poolDemand(ctx context.Context, override *quotaOverride) ([]cha
 
 	var out []channelDemand
 	replaced := false
-	overrideAvatar := ""
-	if override != nil {
-		overrideAvatar = override.Avatar
-	}
 	for rows.Next() {
 		var id int64
 		var slug, avatar string
@@ -85,6 +93,7 @@ func (s *Server) poolDemand(ctx context.Context, override *quotaOverride) ([]cha
 		}
 		if override != nil && override.ID != 0 && override.ID == id {
 			want = override.MaxConcurrent
+			avatar, _ = override.avatarForDemand(&avatar, s.deps.AllowChannelAvatarEdit)
 			replaced = true
 		}
 		out = append(out, channelDemand{slug: slug, want: want,
@@ -93,19 +102,16 @@ func (s *Server) poolDemand(ctx context.Context, override *quotaOverride) ([]cha
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	// A channel being created, or an existing one being enabled for the first
-	// time, has no enabled row to replace — its demand is additional. In the
-	// latter case the caller does not know the avatar (enabling a channel does
-	// not change it), so read the stored one rather than treating the channel as
-	// unbound, which would let it pass a per-engine check it should fail.
+	// Creating or re-enabling a channel adds demand to the enabled rows.
 	if override != nil && !replaced {
-		if override.ID != 0 && overrideAvatar == "" {
+		avatar, loadStored := override.avatarForDemand(nil, s.deps.AllowChannelAvatarEdit)
+		if loadStored {
 			_ = s.deps.DB.Pool.QueryRow(ctx,
 				`SELECT COALESCE(config->>'avatar', '') FROM channels WHERE id = $1`,
-				override.ID).Scan(&overrideAvatar)
+				override.ID).Scan(&avatar)
 		}
 		out = append(out, channelDemand{slug: "（本频道）", want: override.MaxConcurrent,
-			engine: s.engineForChannel(overrideAvatar)})
+			engine: s.engineForChannel(avatar)})
 	}
 	return out, nil
 }
