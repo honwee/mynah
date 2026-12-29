@@ -2,12 +2,11 @@
 """Mynah AvatarEngine gRPC worker — Wav2LipLS (high-quality) backend.
 
 Drop-in alternative to server.py / wav2lip_server.py: same
-proto/avatarengine/v1 contract, model-agnostic pump from avatar_common. Runs in
-the `livetalking` conda env. face_size 192 or 384 chosen by --face-size; the
-checkpoint must match the chosen size (probed from the ckpt's audioBlocks.fc shape).
+proto/avatarengine/v1 contract, model-agnostic pump from avatar_common.
+Use --face-size 192, 256 or 384 with a matching checkpoint and baked avatar.
 
 Model assets (checkpoint + baked avatar dir) are NOT vendored — they are fetched
-by deploy/setup/avatar.sh into $PL_MODELS_DIR and passed here via --ckpt /
+by deploy/setup/wav2lipls.sh into $PL_MODELS_DIR and passed here via --ckpt /
 --avatar-dir (or the WAV2LIPLS_CKPT / AVATAR_DIR env vars). No private paths are
 baked into this file.
 
@@ -38,18 +37,17 @@ from avatarengine.v1 import avatarengine_pb2_grpc as pbg   # noqa: E402
 from avatar_common import AvatarSessionServicer            # noqa: E402
 from wav2lipls_engine import Wav2LipLSEngine               # noqa: E402
 
-LTPRO = ""  # no private path baked in; assets come from env/flags (see deploy/setup/avatar.sh)
-# Checkpoint <-> face_size: probed from each ckpt's audioBlocks.fc shape
-# (out_size 3 => face_size%3==0). Asset paths come from env/flags, never baked in:
-# deploy/setup/avatar.sh downloads them and the wizard passes --ckpt/--avatar-dir.
+LTPRO = ""  # no private path baked in; assets come from env/flags (see deploy/setup/wav2lipls.sh)
+# Per-size fallbacks when neither --ckpt nor WAV2LIPLS_CKPT is set.
 CKPT = {192: os.environ.get("WAV2LIPLS_CKPT_192", ""),
+        256: os.environ.get("WAV2LIPLS_CKPT_256", ""),
         384: os.environ.get("WAV2LIPLS_CKPT_384", "")}
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=9414)
-    ap.add_argument("--face-size", type=int, default=384, choices=[192, 384])
+    ap.add_argument("--face-size", type=int, default=384, choices=CKPT.keys())
     ap.add_argument("--ckpt", default=os.environ.get("WAV2LIPLS_CKPT", ""),
                     help="LS checkpoint (.pth); else $WAV2LIPLS_CKPT / $WAV2LIPLS_CKPT_<size>")
     ap.add_argument("--avatar-dir", default=os.environ.get("AVATAR_DIR", ""),
@@ -69,12 +67,12 @@ def main():
     if not ckpt or not os.path.exists(ckpt):
         raise SystemExit(
             f"wav2lipLS checkpoint not found for face_size={args.face_size}: {ckpt!r}\n"
-            f"  run  deploy/setup/avatar.sh  (or the setup wizard) to fetch it, or pass "
+            f"  run  deploy/setup/wav2lipls.sh  (or the setup wizard) to fetch it, or pass "
             f"--ckpt / set $WAV2LIPLS_CKPT.")
     if not args.avatar_dir or not os.path.isdir(args.avatar_dir):
         raise SystemExit(
             f"avatar dir not found: {args.avatar_dir!r}\n"
-            f"  run  deploy/setup/avatar.sh  (or the setup wizard) to fetch the default "
+            f"  run  deploy/setup/wav2lipls.sh  (or the setup wizard) to fetch the default "
             f"avatar, or pass --avatar-dir / set $AVATAR_DIR.")
 
     log.info("loading Wav2LipLSEngine (face_size=%d) ...", args.face_size)

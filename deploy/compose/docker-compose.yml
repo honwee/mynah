@@ -91,9 +91,9 @@ services:
     command:
       - wav2lipls_server.py
       - --port=${AVATAR_PORT:-9420}
-      - --face-size=${FACE_SIZE:-384}
+      - --face-size=${FACE_SIZE:-256}
       - --avatar-dir=${AVATAR_DIR:-${PL_MODELS_DIR:?set PL_MODELS_DIR in .env}/avatars/personalive-default}
-      - --ckpt=${WAV2LIPLS_CKPT:-${PL_MODELS_DIR:?set PL_MODELS_DIR in .env}/wav2lipls/wav2lipls-${FACE_SIZE:-384}.pth}
+      - --ckpt=${WAV2LIPLS_CKPT:-${PL_MODELS_DIR:?set PL_MODELS_DIR in .env}/wav2lipls/wav2lipls-${FACE_SIZE:-256}.pth}
 
   # ---- Turn detector — Smart Turn v3.2 (Pipecat, BSD-2), audio end-of-turn.
   # The 32MB ONNX model is bundled in the repo (workers/turn/models/) and
