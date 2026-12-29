@@ -1,0 +1,103 @@
+* { box-sizing: border-box; }
+body {
+  margin: auto;
+  max-width: 1200px;
+  padding: 0 clamp(16px, 4vw, 48px) 32px;
+  color: #20212b;
+  background: #f6f7fa;
+  font: 15px/1.4 system-ui, sans-serif;
+}
+svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+header, .local, .model, button, .sync { display: flex; align-items: center; }
+header { height: clamp(76px, 12vh, 112px); gap: 10px; }
+.brand { width: 36px; height: 36px; stroke: none; }
+strong { font-size: 23px; letter-spacing: -1px; }
+h1 { font-size: 17px; font-weight: 500; padding-left: 17px; margin-left: 7px; border-left: 1px solid #ccd0d9; }
+.local { margin-left: auto; gap: 6px; font-size: 13px; color: #515468; }
+.local svg { width: 16px; }
+main { display: grid; grid-template-columns: 1.7fr minmax(340px, 1fr); gap: 22px; }
+section { background: white; border-radius: 22px; border: 1px solid #e2e4eb; overflow: hidden; box-shadow: 0 5px 16px #19244306; }
+.preview { display: flex; flex-direction: column; }
+.stage {
+  flex: 1;
+  position: relative;
+  min-height: 370px;
+  background: radial-gradient(ellipse at 45% 38%, #f4f3ff 2%, #d4cffa 60%, #b8b1ef);
+}
+.stage::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(#4b3d851e 0.9px, transparent 1px) center/19px 19px;
+}
+#scene { position: absolute; inset: 0; width: 100%; height: 100%; }
+#state, .fps {
+  position: absolute;
+  top: 20px;
+  border-radius: 20px;
+  background: #ffffffcd;
+  font-size: 13px;
+  font-weight: 550;
+  padding: 7px 13px;
+}
+#state { left: 20px; }
+#state::before { content: ""; display: inline-block; background: #9597aa; border-radius: 50%; width: 8px; height: 8px; margin-right: 7px; }
+#state.active::before { background: #31ab62; }
+.fps { right: 20px; font-variant-numeric: tabular-nums; }
+#notice { position: absolute; top: 42%; width: 100%; padding: 0 10%; text-align: center; }
+.model { padding: 20px 24px; gap: 10px; }
+.model div { min-width: 0; margin-right: auto; }
+h2 { font-size: 19px; letter-spacing: -0.6px; font-weight: 650; margin: 0; }
+#name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+#rig { font-size: 13px; color: #626576; }
+.panel { padding: 25px 26px; }
+.scope { background: #20212c; border-radius: 13px; margin: 15px 0; padding: 13px 15px 8px; color: #e2e4f1; font-size: 13px; }
+#level { float: right; }
+#level, output, #delay { font: 13px/1.5 ui-monospace, monospace; }
+#wave { display: block; width: 100%; height: 50px; }
+.controls { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+button {
+  justify-content: center;
+  gap: 8px;
+  height: 43px;
+  padding: 0 14px;
+  background: white;
+  color: inherit;
+  border: 1px solid #d8dbe5;
+  border-radius: 11px;
+  font: 600 14px system-ui, sans-serif;
+  white-space: nowrap;
+  cursor: pointer;
+}
+button:hover:enabled { background: #f3f2fd; border-color: #beb6ea; }
+button:disabled { cursor: default; color: #8d92a2; background: #f6f7fa; }
+button[hidden] { display: none; }
+#demo { background: #b6f686; border-color: #a5ea71; }
+#demo:hover { background: #a1ef64; }
+[role=alert] { color: #a22743; font-size: 13px; margin: 10px 0 0; }
+[role=alert]:empty { display: none; }
+#model-error { margin: 0 24px 15px; }
+.weights { margin: 24px 0 14px; padding-top: 21px; border-top: 1px solid #e6e7ee; }
+.meter { display: grid; grid-template-columns: 54px 1fr 37px; gap: 10px; height: 32px; align-items: center; font-size: 14px; font-weight: 550; }
+.meter div { background: #eff0f5; height: 8px; border-radius: 5px; overflow: hidden; }
+.meter i { display: block; height: 100%; background: #7c6bd9; transform-origin: left; border-radius: inherit; }
+.meter:last-child i { background: #9c9fb3; }
+output { text-align: right; }
+.sync { justify-content: space-between; gap: 4px; color: #585b70; margin-top: 18px; font-size: 13px; }
+#delay { color: #20212b; font-weight: 600; }
+@media (max-width: 800px) {
+  body { max-width: 590px; }
+  main { grid-template-columns: 100%; gap: 16px; }
+  .stage { min-height: 0; flex: auto; aspect-ratio: 1.13; }
+  .model, .panel { padding: 16px; }
+  .model { flex-wrap: wrap; }
+  .model div { flex: 1 1 90px; }
+  button { padding: 0 9px; font-size: 13px; }
+  #state, .fps { top: 12px; font-size: 11px; padding: 5px 9px; }
+  #state { left: 12px; }
+  .fps { right: 12px; }
+}
+@media (max-width: 450px) {
+  .local { font-size: 0; gap: 0; }
+  .local svg { width: 18px; }
+}
