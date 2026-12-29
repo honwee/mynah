@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,8 +39,13 @@ func (replyLLM) StreamChat(_ context.Context, _ string, _, _ []core.ChatMessage,
 // Use the production ICE mux to include loopback even on isolated CI hosts.
 var loopbackICE = sync.OnceValue(func() error { return rtc.ConfigureICE("127.0.0.1:0", nil) })
 
+type chatTiming struct {
+	start, voiced, end time.Time
+}
+
 // Real non-trickle WebRTC and DataChannel, with only the HTTP speech
-// service and LLM stubbed. Use -parallel=10 -count=10 for 100 visitors.
+// service and LLM stubbed. Run alone with -parallel=10 -count=10 -v for
+// 100 visitors. CPU includes both peers, the HTTP fixture and teardown.
 func TestAudioOnlyEmptyPool(t *testing.T) {
 	if err := loopbackICE(); err != nil {
 		t.Fatal(err)
@@ -54,15 +61,52 @@ func TestAudioOnlyEmptyPool(t *testing.T) {
 		testAudioVisitor(t, m)
 		return
 	}
-	for range 10 {
+	var turns [10]chatTiming
+	start, cpu := time.Now(), processCPU()
+	t.Cleanup(func() {
+		wall, used := time.Since(start), processCPU()-cpu
+		// Each parallel subtest writes its own slot. Measure actual overlap
+		// without a barrier that would deadlock at lower -parallel settings.
+		var voiced, end []int64
+		var lastStart, firstEnd time.Time
+		for _, turn := range turns {
+			if turn.start.IsZero() { // failed or filtered subtest
+				continue
+			}
+			if turn.start.After(lastStart) {
+				lastStart = turn.start
+			}
+			if firstEnd.IsZero() || turn.end.Before(firstEnd) {
+				firstEnd = turn.end
+			}
+			voiced = append(voiced, turn.voiced.Sub(turn.start).Microseconds())
+			end = append(end, turn.end.Sub(turn.start).Microseconds())
+		}
+		if len(voiced) == 0 {
+			return
+		}
+		overlap := max(0, firstEnd.Sub(lastStart).Microseconds())
+		t.Logf("visitors=%d chat_overlap_us=%d wall_us=%d", len(voiced), overlap, wall.Microseconds())
+		if cpu >= 0 && used >= 0 {
+			t.Logf("process_cpu_us=%d mean_cores=%.3f", used.Microseconds(), float64(used)/float64(wall))
+		}
+		report := func(label string, samples []int64) {
+			slices.Sort(samples)
+			rank := func(p int) int64 { return samples[(p*len(samples)-1)/100] }
+			t.Logf("chat_to_%s p50_us=%d p95_us=%d samples_us=%v", label, rank(50), rank(95), samples)
+		}
+		report("voiced", voiced)
+		report("end", end)
+	})
+	for i := range turns {
 		t.Run("visitor", func(t *testing.T) {
 			t.Parallel()
-			testAudioVisitor(t, m)
+			turns[i] = testAudioVisitor(t, m)
 		})
 	}
 }
 
-func testAudioVisitor(t *testing.T, m *Manager) {
+func testAudioVisitor(t *testing.T, m *Manager) chatTiming {
 	pcm := make([]byte, 4800*2) // 200 ms at the TTS service's 24 kHz
 	for i := range len(pcm) / 2 {
 		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(int16(10000*math.Sin(2*math.Pi*500*float64(i)/24000))))
@@ -171,11 +215,15 @@ func testAudioVisitor(t *testing.T, m *Manager) {
 	}
 	var lastTimestamp uint32
 	var haveRTP bool
+	var chat chatTiming
+	var firstSILK []byte
+	var interruptedFrames int
 	for _, text := range []string{bundle.Greeting, interrupted, "Hello again."} {
 		switch text {
 		case interrupted:
 			s.Speak(text)
 		case "Hello again.":
+			chat.start = time.Now()
 			s.Chat("hello")
 		}
 		expect(message{"start", ""})
@@ -203,8 +251,27 @@ func testAudioVisitor(t *testing.T, m *Manager) {
 				energy += x * x
 			}
 			if pkt.Payload[0]>>3 == 9 { // Opus TOC: wideband SILK, 20 ms
+				// A pre-interrupt underrun can leave older packets in flight
+				// after the first quiet packet. Each turn encodes the same
+				// fixture with a fresh encoder, so its first packet repeats.
+				if firstSILK == nil {
+					firstSILK = bytes.Clone(pkt.Payload)
+				}
+				late := !chat.start.IsZero() && frames == 0 && !bytes.Equal(pkt.Payload, firstSILK)
+				if text == interrupted || late {
+					interruptedFrames++
+					if interruptedFrames >= 12 {
+						t.Fatalf("interruption received %d frames", interruptedFrames)
+					}
+				}
+				if late {
+					continue
+				}
 				frames++
 				if energy > 1 {
+					if !chat.start.IsZero() && voiced == 0 {
+						chat.voiced = time.Now()
+					}
 					voiced++
 				}
 				if text == interrupted && frames == 2 {
@@ -221,7 +288,7 @@ func testAudioVisitor(t *testing.T, m *Manager) {
 			case <-deadline:
 				t.Fatal("TTS request was not canceled")
 			}
-			if voiced == 0 || frames >= 12 {
+			if voiced == 0 {
 				t.Fatalf("interruption received %d voiced packets in %d frames", voiced, frames)
 			}
 		} else {
@@ -231,6 +298,9 @@ func testAudioVisitor(t *testing.T, m *Manager) {
 			}
 		}
 		expect(message{"end", ""})
+		if !chat.start.IsZero() {
+			chat.end = time.Now() // observed both trailing silence and DataChannel end
+		}
 		if s.IsSpeaking() || s.State() != "idle" {
 			t.Fatal("turn did not return to idle")
 		}
@@ -239,6 +309,7 @@ func testAudioVisitor(t *testing.T, m *Manager) {
 	if m.KickSession(id) || releases.Load() != 1 {
 		t.Fatalf("releases: %d", releases.Load())
 	}
+	return chat
 }
 
 type cancelProbe struct {

@@ -2,7 +2,9 @@
 export const vowels = ["aa", "ih", "ou", "ee", "oh"];
 export const rest = Object.freeze({ aa: 0, ih: 0, ou: 0, ee: 0, oh: 0, closed: 1 });
 
-const edges = [100, 400, 625, 950, 1550, 2250, 3500];
+// Keep the second peak of rounded o below the central vowel in Mandarin e.
+// The extra high band catches frication outside the vowel bands.
+const edges = [100, 400, 625, 875, 1200, 2250, 3500, 7500];
 
 export function features(samples, spectrum, sampleRate) {
   let sum = 0;
@@ -20,15 +22,22 @@ export function features(samples, spectrum, sampleRate) {
 }
 
 export function visemes({ rms, bands }) {
-  // Gate background noise, then compress the range between quiet and loud speech.
   if (rms <= 0.01) return rest;
+  const [low, mid, high, back, front, bright, hiss = 0] = bands;
+  // Silence covers the stop gap in b/p. A quiet low murmur (m) or mostly
+  // high-frequency friction (f) also suggests closure. These cues aren't
+  // unique to the initials. Keep vowels with a clear second peak open.
+  const other = mid + high + back + front + bright;
+  if (rms < 0.06 && (low > 9 * (other + hiss) || hiss > 4 * (low + other))) return rest;
+
   const open = Math.min(1, Math.sqrt((rms - 0.01) / 0.11));
-  // Coarse first/second formant pairs. A single peak still opens the jaw.
-  const [low, mid, high, back, front, bright] = bands;
+  // Coarse first/second formant pairs. VRM has no dedicated ü preset.
+  // Blend the rounding of ou with the front articulation of ih.
+  const roundedFront = Math.sqrt(low * front);
   const scores = {
-    aa: Math.sqrt(high * back),
-    ih: Math.sqrt(low * bright),
-    ou: Math.sqrt(low * high),
+    aa: Math.sqrt(high * (back + front)),
+    ih: Math.sqrt(low * bright) + 0.35 * roundedFront,
+    ou: Math.sqrt(low * (high + back)) + 0.65 * roundedFront,
     ee: Math.sqrt(mid * front),
     oh: Math.sqrt(mid * back),
   };
@@ -40,7 +49,7 @@ export function visemes({ rms, bands }) {
 
 export function smooth(previous, target, elapsedMs) {
   // One interpolation factor keeps the six weights normalized across vowel changes.
-  const tau = target.closed < previous.closed ? 32 : 45;
+  const tau = target.closed < previous.closed ? 18 : 24;
   const mix = 1 - Math.exp(-elapsedMs / tau);
   const next = {};
   for (const key of Object.keys(rest)) {

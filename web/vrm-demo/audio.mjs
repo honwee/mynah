@@ -1,5 +1,6 @@
 import { features, rest, smooth, visemes } from "./visemes.mjs";
 import { connectChannel } from "./channel.mjs";
+import { DemoTiming } from "./timing.mjs";
 
 const interval = 0.9;
 const peaks = [[750, 1250], [250, 2500], [250, 750], [500, 2000], [500, 1125]];
@@ -35,6 +36,7 @@ export class AudioInput {
   stop(error) {
     const current = this.current;
     this.current = null;
+    clearInterval(current?.timer);
     current?.controller?.abort();
     if (current?.receiver) current.receiver.srcObject = null;
     current?.source?.disconnect();
@@ -64,6 +66,14 @@ export class AudioInput {
       const analyser = current.analyser = context.createAnalyser();
       analyser.fftSize = this.samples.length;
       analyser.smoothingTimeConstant = 0;
+      // Keep spectral resolution for the vowel pairs, but let the newest
+      // 10 ms drive opening and closure. Analyse between paints as well as
+      // immediately before rendering. Both callbacks use the audio clock.
+      current.recent = this.samples.subarray(-Math.round(context.sampleRate * 0.01));
+      const analyse = () => {
+        current.last = context.currentTime;
+        current.timer = setInterval(() => this.update(), 8);
+      };
       if (live) {
         current.muted = false;
         current.controller = new AbortController();
@@ -83,6 +93,7 @@ export class AudioInput {
             current.source = context.createMediaStreamSource(current.stream);
             if (!current.muted) current.source.connect(analyser);
             analyser.connect(context.destination);
+            analyse();
           },
           ready: controls => {
             current.controls = controls;
@@ -91,6 +102,7 @@ export class AudioInput {
           mute: muted => {
             if (current.muted === muted) return;
             current.muted = muted;
+            current.last = context.currentTime;
             if (current.track) {
               current.track.enabled = !muted;
               // The receiver can still have decoded samples buffered when
@@ -125,13 +137,14 @@ export class AudioInput {
       }
 
       current.source.connect(analyser);
+      analyse();
       if (!current.stream) {
         // Never monitor the microphone through the speakers.
         analyser.connect(context.destination);
         const start = context.currentTime + 0.05;
         current.source.start(start);
         current.playing = true;
-        if (!input) current.demoStart = start;
+        if (!input) current.timing = new DemoTiming(start * 1000, interval * 1000);
       }
       this.onChange(kind);
     } catch (error) {
@@ -143,20 +156,20 @@ export class AudioInput {
     }
   }
 
-  update(elapsedMs) {
-    const analyser = this.current?.analyser;
-    if (!analyser || this.current.muted) return;
+  update() {
+    const current = this.current;
+    if (!current?.source || current.muted) return;
+    const now = this.context.currentTime;
+    const elapsedMs = 1000 * (now - current.last);
+    if (elapsedMs <= 0) return; // don't smooth twice over the same audio
+    current.last = now;
+    const { analyser, recent, timing } = current;
     analyser.getFloatTimeDomainData(this.samples);
     analyser.getFloatFrequencyData(this.spectrum);
-    const input = features(this.samples, this.spectrum, this.context.sampleRate);
+    const input = features(recent, this.spectrum, this.context.sampleRate);
     this.rms = input.rms;
-    const closed = this.weights.closed > 0.75;
-    this.weights = smooth(this.weights, visemes(input), elapsedMs);
-    // Anchor the opening edge to its scheduled pulse before rendering can stall.
-    const start = this.current.demoStart;
-    if (start !== undefined && closed && this.weights.closed <= 0.75) {
-      const pulse = Math.floor((this.context.currentTime - start) / interval);
-      if (pulse >= 0) return start + pulse * interval;
-    }
+    const target = visemes(input);
+    this.weights = smooth(this.weights, target, elapsedMs);
+    timing?.analyse(1000 * this.context.currentTime, performance.now(), target.closed <= 0.75, this.weights.closed <= 0.75);
   }
 }

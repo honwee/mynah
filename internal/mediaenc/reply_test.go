@@ -156,6 +156,25 @@ func TestReplyCancelBlockedWriter(t *testing.T) {
 	})
 }
 
+func TestAvailablePCMReservesPaddedTail(t *testing.T) {
+	r := NewReplyPacer(nil).Begin(t.Context(), nil)
+	for range cap(r.packets) - 1 {
+		r.packets <- opusSilence
+	}
+	if err := r.WritePCM(replyTone(79)); err != nil {
+		t.Fatal(err)
+	}
+	if n := r.AvailablePCM(); n != 320-79 {
+		t.Fatalf("remaining samples = %d, want 241", n)
+	}
+	if err := r.End(); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.packets) != cap(r.packets) {
+		t.Fatal("expected the padded tail to occupy the last packet")
+	}
+}
+
 func BenchmarkReplyEncode20ms(b *testing.B) {
 	r := NewReplyPacer(nil).Begin(b.Context(), nil)
 	pcm := replyTone(320)

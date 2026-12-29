@@ -240,6 +240,19 @@ func qwenServeEvents(s *Session) qwenrt.ServeEvents {
 				}
 				pending = pending[:0]
 			}
+			// Qwen and Pipecat deliver barge-in on this same callback loop.
+			// Never wait for an Opus slot here. Preserve one continuous prefix
+			// and ignore the rest of an overflowing reply, including its Done.
+			if turn.audio != nil {
+				if n := turn.audio.AvailablePCM(); n < len(out) {
+					log.Printf("[turn %s] cloud audio queue full, truncating reply", s.ID)
+					turn.writePCM(out[:n], "")
+					turn.endPlayback()
+					turn = nil
+					userText = ""
+					return
+				}
+			}
 			turn.writePCM(out, "")
 			seq = turn.seq
 		},

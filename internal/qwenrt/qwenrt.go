@@ -180,7 +180,7 @@ func Dial(ctx context.Context, cfg Config) (*Conn, error) {
 		}
 	}
 	ws.SetReadDeadline(time.Time{})
-	go c.readLoop()
+	go c.readLoop(cfg.CloudVAD())
 	return c, nil
 }
 
@@ -194,8 +194,8 @@ func (c *Conn) send(v any) error {
 	return c.ws.WriteMessage(websocket.TextMessage, b)
 }
 
-func (c *Conn) readLoop() {
-	defer c.once.Do(func() { close(c.dead) })
+func (c *Conn) readLoop(cloudVAD bool) {
+	defer c.Close()
 	for {
 		_, data, err := c.ws.ReadMessage()
 		if err != nil {
@@ -208,11 +208,29 @@ func (c *Conn) readLoop() {
 		if ev.Type == "response.created" {
 			c.lastResp.Store(time.Now().UnixNano())
 		}
-		select {
-		case c.events <- ev:
-		default: // idle overflow (post-cancel stragglers); turns drain first
+		if !c.enqueue(ev, cloudVAD) {
+			return
 		}
 	}
+}
+
+func (c *Conn) enqueue(ev event, cloudVAD bool) bool {
+	// Cloud mode has a continuous Serve consumer. Preserve wire order even
+	// across a burst: dropping speech_started or response.done loses control
+	// of playback. Close also releases a reader waiting for the consumer.
+	if cloudVAD {
+		select {
+		case c.events <- ev:
+			return true
+		case <-c.dead:
+			return false
+		}
+	}
+	select {
+	case c.events <- ev:
+	default: // idle manual overflow (post-cancel stragglers); turns drain first
+	}
+	return true
 }
 
 // Alive reports whether the WebSocket is still up.
@@ -246,7 +264,12 @@ func (c *Conn) Cancel() {
 }
 
 // Close tears down the WebSocket (the server drops the conversation context).
-func (c *Conn) Close() { _ = c.ws.Close() }
+func (c *Conn) Close() {
+	c.once.Do(func() {
+		close(c.dead)
+		_ = c.ws.Close()
+	})
+}
 
 // Preview auditions a voice: dial a throwaway session pinned to that voice
 // (voice only binds on the first session.update — an existing conn can never
