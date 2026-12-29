@@ -35,6 +35,15 @@ Hardening notes:
     also covers cached and local binaries and disables the Go build fallback.
   - The FlashHead source clone, model downloads, pip/conda dependencies and
     already extracted presets, Miniconda and Ollama remain outside these checks.
+- **Give each cloud instance its own PostgreSQL password.** The default
+  `mynahctl prepare-image` saves an empty cluster and its password in the
+  image. All clones inherit that password, even though each gets its own
+  admin password, JWT secret and TLS certificate. On a disposable builder,
+  use `mynahctl prepare-image --defer-db-init` to generate the database
+  credentials on each clone's first start. Follow the
+  [capture checks](deploy/cloud/README.md#preparing-an-image-for-capture)
+  because older controllers silently ignore the flag. Both modes destroy
+  existing data. Upgrading does not rotate credentials on deployed instances.
 - **Enable `--require-session-token` on cored** after updating your clients.
   It defaults to off for compatibility. Session IDs are sequential and easy to
   guess. With the flag off, anyone who can reach the visitor API and knows a
