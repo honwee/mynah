@@ -19,9 +19,19 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Resolve FLASHHEAD_DIR: explicit env > .env file > docker-compose.yml default.
+# Resolve FLASHHEAD_DIR: explicit env > .env file > checkout-local default.
 if [ -z "${FLASHHEAD_DIR:-}" ] && [ -f "$SCRIPT_DIR/.env" ]; then
-  FLASHHEAD_DIR="$(grep -E '^FLASHHEAD_DIR=' "$SCRIPT_DIR/.env" 2>/dev/null | tail -1 | cut -d= -f2- || true)"
+  # Read assignments as data, last one wins. Inside quotes even " #" is literal.
+  while IFS= read -r line || [[ -n $line ]]; do
+    [[ $line =~ ^[[:space:]]*FLASHHEAD_DIR[[:space:]]*= ]] || continue
+    value="${line#*=}"
+    if [[ $value =~ ^[[:space:]]*\"([^\"]*)\"([[:space:]]+#.*)?[[:space:]]*$ ||
+          $value =~ ^[[:space:]]*\'([^\']*)\'([[:space:]]+#.*)?[[:space:]]*$ ]]; then
+      FLASHHEAD_DIR="${BASH_REMATCH[1]}"
+    else
+      FLASHHEAD_DIR="$(sed -E 's/[[:space:]]+#.*//; s/^[[:space:]]+|[[:space:]]+$//g' <<< "$value")"
+    fi
+  done < "$SCRIPT_DIR/.env"
 fi
 # Where to clone. Under this checkout by default so a fresh box needs no
 # pre-provisioned data disk; set FLASHHEAD_DIR (same value the compose stack

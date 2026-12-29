@@ -27,9 +27,10 @@ Hardening notes:
 - **Initial admin password is printed to the process log** on first start and
   the account is flagged must-change (the console forces a password change on
   first login). Treat early logs as sensitive; rotate the password immediately.
-- **Visitor endpoints are rate-limited per IP** (default 30 req/min,
-  `--visitor-rate-limit`, 0 disables). This bounds request abuse, not GPU
-  capacity — the avatar worker serves one session at a time and published
+- **Visitor endpoints are rate-limited per IP**. Offers and controls share
+  `--visitor-rate-limit` (default 30 req/min). Polling `/is_speaking` has a
+  separate limit of 300 req/min. Set `--visitor-rate-limit=0` to disable both.
+  To limit GPU load, the avatar worker serves one session at a time and published
   channels enforce `max_concurrent`. For a public internet deployment, put
   cored behind your own gateway/WAF and use **published channels** (token /
   allowed-domain / CIDR) rather than exposing the raw `/offer` route.

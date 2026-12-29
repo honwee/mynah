@@ -23,8 +23,9 @@ import (
 type Server struct {
 	mgr      *session.Manager
 	webDir   string
-	channels *channel.Registry // nil = channel publish disabled (no --db)
-	rl       *ratelimit        // per-IP guard on visitor endpoints; nil = off
+	channels *channel.Registry    // nil = channel publish disabled (no --db)
+	rl       *ratelimit           // shared by offers and visitor controls
+	pollRL   *ratelimit           // polling must not consume /human tokens
 	chroma   func() config.Chroma // live keyer knobs for the visitor page; nil = defaults
 }
 
@@ -32,9 +33,18 @@ func New(mgr *session.Manager, webDir string, channels *channel.Registry) *Serve
 	return &Server{mgr: mgr, webDir: webDir, channels: channels}
 }
 
-// SetRateLimit enables the per-IP token bucket on the visitor endpoints
-// (requests/min sustained, equal burst). 0 disables it.
-func (s *Server) SetRateLimit(perMin int) { s.rl = newRatelimit(perMin) }
+// SpeakingPollsPerMinute allows five /is_speaking polls per second per IP.
+const SpeakingPollsPerMinute = 300
+
+// SetRateLimit sets the per-IP limit for offers and controls and enables a
+// separate polling bucket. Both allow a full minute's burst. Zero disables both.
+func (s *Server) SetRateLimit(perMin int) {
+	s.rl = newRatelimit(perMin)
+	s.pollRL = nil
+	if s.rl != nil {
+		s.pollRL = newRatelimit(SpeakingPollsPerMinute)
+	}
+}
 
 // SetChromaSource makes the visitor page's keyer knobs follow the live
 // config (avatar.chroma) instead of the built-in defaults; the playground's
@@ -49,13 +59,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/offer", cors(s.rl.guard(s.handleOffer)))
 	mux.HandleFunc("/human", cors(s.rl.guard(s.handleHuman)))
 	mux.HandleFunc("/interrupt_talk", cors(s.rl.guard(s.handleInterrupt)))
-	mux.HandleFunc("/is_speaking", cors(s.handleIsSpeaking))
+	mux.HandleFunc("/is_speaking", cors(s.pollRL.guard(s.handleIsSpeaking)))
 	mux.HandleFunc("/set_audiotype", cors(s.rl.guard(s.handleSetAudiotype)))
 	// Action choreography (动作编排): list the baked one-shot clips and trigger
 	// one on a live session (channel visitor page demo buttons use these).
 	mux.HandleFunc("GET /actions", cors(s.handleActions))
 	mux.HandleFunc("POST /action", cors(s.rl.guard(s.handleAction)))
-	for _, p := range []string{"/offer", "/human", "/interrupt_talk", "/actions", "/action"} {
+	for _, p := range []string{"/offer", "/human", "/interrupt_talk", "/is_speaking", "/actions", "/action"} {
 		mux.HandleFunc("OPTIONS "+p, preflight)
 	}
 	if s.channels != nil {
