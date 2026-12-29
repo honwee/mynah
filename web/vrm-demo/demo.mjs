@@ -10,19 +10,9 @@ const meters = Object.keys(rest).map(key => {
   return { key, bar: row.querySelector("i"), value: row.querySelector("output") };
 });
 const scope = byId("wave").getContext("2d");
-const delays = [];
-function resetDelay() {
-  delays.length = 0;
-  byId("delay").textContent = "— ms";
-}
-
-function recordDelay(ms) {
-  delays.push(ms);
-  if (delays.length > 50) delays.shift();
-  const sorted = [...delays].sort((a, b) => a - b);
-  const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1];
-  byId("delay").textContent = `${Math.round(p95)} ms (n=${sorted.length})`;
-}
+let timing;
+// Keep the last demo report available in DevTools after Stop.
+window.mynahTiming = () => timing?.report();
 
 const audio = new AudioInput((status, error) => {
   const active = status !== "Idle";
@@ -33,8 +23,10 @@ const audio = new AudioInput((status, error) => {
   byId("speak").disabled = byId("interrupt").disabled = status !== "Channel audio";
   byId("source").textContent = active ? "Input level" : "No input";
   byId("audio-error").textContent = error ?? "";
-  if (active) resetDelay();
-  else display();
+  if (active) {
+    timing = audio.current.timing;
+    byId("delay").textContent = "— ms";
+  } else display();
 });
 
 function picker(button, field, select) {
@@ -76,7 +68,10 @@ async function load(file) {
     byId("name").textContent = file?.name ?? "Pip";
     byId("rig").textContent = label ?? "Procedural avatar";
     byId("reset").hidden = !file;
-    resetDelay();
+    if (audio.current?.timing) {
+      timing.reset(audio.context.currentTime * 1000);
+      byId("delay").textContent = "— ms";
+    }
   } catch {
     byId("model-error").textContent = "Could not load model. Choose a self-contained VRM, GLB or glTF file.";
   } finally {
@@ -89,7 +84,7 @@ byId("reset").onclick = () => load();
 
 // Diagnostics and audio remain usable if the CDN or WebGL is unavailable.
 import("./avatar.mjs").then(({ createStage }) => {
-  stage = createStage(byId("scene"));
+  stage = createStage(byId("scene"), params.get("quality") === "low");
   byId("notice").hidden = true;
   byId("load").disabled = false;
 }).catch(() => {
@@ -122,10 +117,15 @@ display();
 function frame(now) {
   const elapsed = Math.max(0, now - previous);
   previous = now;
-  const onset = audio.update(elapsed);
+  audio.update();
   try {
     const driven = stage?.render(audio.weights, now / 1000, elapsed / 1000);
-    if (driven && onset !== undefined) recordDelay(1000 * (audio.context.currentTime - onset));
+    if (driven && audio.current?.timing?.submit(
+      1000 * audio.context.currentTime, performance.now(), audio.weights.closed <= 0.75,
+    )) {
+      const { p95Ms, submitted } = timing.report();
+      byId("delay").textContent = `${Math.round(p95Ms.toSubmit)} ms (n=${submitted})`;
+    }
   } catch {
     if (byId("reset").hidden) {
       stage = null;

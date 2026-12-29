@@ -4,7 +4,33 @@ import (
 	"context"
 	"encoding/base64"
 	"testing"
+	"testing/synctest"
 )
+
+func TestCloudBurstRetainsVAD(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &Conn{events: make(chan event, 1), dead: make(chan struct{})}
+		audio := event{Type: "response.audio.delta"}
+		vad := event{Type: "input_audio_buffer.speech_started"}
+		c.events <- audio
+		done := make(chan bool, 1)
+		go func() { done <- c.enqueue(vad, true) }()
+		synctest.Wait()
+		if len(done) != 0 || <-c.events != audio {
+			t.Fatal("VAD was discarded or jumped ahead of earlier events")
+		}
+		if !<-done || <-c.events != vad {
+			t.Fatal("missing speech_started after a full inbox")
+		}
+		c.events <- audio
+		go func() { done <- c.enqueue(vad, true) }()
+		synctest.Wait()
+		close(c.dead)
+		if <-done {
+			t.Fatal("closing the connection did not release the reader")
+		}
+	})
+}
 
 func TestServeLateCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())

@@ -28,15 +28,42 @@ the preview shows an error and the audio meters still work.
    renders. **Reset** restores the animated procedural avatar.
 
 The level is RMS in dBFS. FPS counts submitted frames. The delay estimate uses
-only the demo signal and reports the P95 from scheduled pulse to a frame with
-at least 25% commanded opening. The sample count `n` covers up to 50 detected
-openings. It cannot measure what the viewer hears or sees.
-A quiet room, foreground tab and a small model make comparison easier.
+only the demo signal. It reports P95 from scheduled onset to a submitted frame
+with at least 25% commanded opening. `n` counts submitted openings among the
+last 50 scheduled pulses. It cannot measure what the viewer hears or sees.
 
 Files stay in the browser and are decoded in memory. Pip is built in code.
 You are responsible for rights to any model and audio you load. No third-party
 character is supplied or endorsed. See the [design and measurement notes](../../docs/design/vrm-browser-avatar-prototype.md)
 for the worker-free session design, dependency licenses and limitations.
+
+## Profile mouth timing
+
+Keep the tab foregrounded, wait for Pip to appear and click **Play demo**.
+After at least 20 pulses, press **Stop** and run this in DevTools before
+starting another input. The report contains timing data only.
+
+```js
+const report = window.mynahTiming();
+console.table(report.pulses);
+console.log(report.p95Ms, report);
+```
+
+- `toTarget`, `toPose` and `toSubmit` are milliseconds from scheduled onset
+  on the audio clock to 25% raw opening, smoothed opening and frame submission.
+  `smoothing` is the time between the first two crossings.
+- `poseToSubmitWall` includes waiting for a frame and submitting it.
+  `frameGap` measures the interval between submissions, over up to 1,800 gaps.
+  Both use the performance clock. Compare `elapsedAudioMs` and `elapsedWallMs`
+  for clock drift. Never add the two clocks or sum stage percentiles.
+- A null stage means no crossing was observed. `missed` counts completed pulse
+  periods without a submitted opening. The newest period may still be in progress.
+  Changing models resets the sample window.
+
+Repeat at the same viewport with [reduced resolution](http://127.0.0.1:8000/?quality=low)
+to check sensitivity to render load. This caps the canvas at 0.7 pixels per CSS
+pixel and disables antialiasing. Append `&quality=low` to a live lab URL to try
+the same setting during replies. Only the scheduled demo has a known onset.
 
 ## Live replies
 
@@ -73,7 +100,7 @@ channel's visitor token. Keep admin credentials out of the lab URL.
    report HTTP 429. **Stop** or selecting a local source in the first tab
    disconnects it. Retry in the second tab after the server releases the slot.
 
-Run the mapping and simulated channel tests with Node and no npm install.
+Run the mapping, timing and simulated channel tests with Node and no npm install.
 
 ```sh
 node --test web/vrm-demo/*.test.mjs

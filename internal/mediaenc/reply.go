@@ -52,6 +52,13 @@ func (p *ReplyPacer) Flush() {
 	p.mu.Unlock()
 }
 
+// AvailablePCM is the number of samples the sole producer can write without
+// waiting for playback, including room to pad the final frame in End. The
+// pacer can only increase this bound while the producer is writing.
+func (r *Reply) AvailablePCM() int {
+	return max(0, (cap(r.packets)-len(r.packets))*len(r.frame)-r.used)
+}
+
 // WritePCM accepts arbitrarily split normalized float PCM. EncodeSILK takes
 // signed PCM at the bandwidth's native rate, avoiding a 48 kHz resample.
 func (r *Reply) WritePCM(pcm []float32) error {

@@ -42,7 +42,7 @@ function lab(t, { config = { audio_only: true }, ice = "complete", command = { c
   t.after(() => { delete globalThis.RTCPeerConnection; delete globalThis.MediaStream; delete globalThis.Audio; });
   const audio = new AudioInput((status, error) => changes.push([status, error]));
   audio.context = {
-    resume() {}, sampleRate: 48000, destination: "speakers",
+    resume() {}, currentTime: 0, sampleRate: 48000, destination: "speakers",
     createMediaStreamSource(stream) {
       assert.deepEqual(stream.getTracks(), [peers.at(-1).track]);
       return {
@@ -93,12 +93,38 @@ test("Stop while gathering ICE detaches the listener and never sends an offer", 
   assert.equal(requests.length, 1);
 });
 
+test("analysis runs between frames and advances only once per audio timestamp", async t => {
+  const { audio } = lab(t);
+  let tick, cleared;
+  t.mock.method(globalThis, "setInterval", (fn, ms) => {
+    assert.equal(ms, 8);
+    tick = fn;
+    return 17;
+  });
+  t.mock.method(globalThis, "clearInterval", id => { cleared = id; });
+  await audio.start("Channel audio", channel);
+  audio.context.currentTime = 0.008;
+  tick();
+  const pose = audio.weights;
+  assert.ok(pose.closed < 0.75 && pose.closed > 0);
+  audio.update(); // paint at the same audio timestamp
+  assert.equal(audio.weights, pose);
+  audio.current.analyser.getFloatTimeDomainData = samples => samples.fill(1).fill(0, -480);
+  audio.context.currentTime = 0.016;
+  tick();
+  assert.equal(audio.rms, 0); // only the latest 10 ms at 48 kHz
+  assert.ok(audio.weights.closed > pose.closed);
+  audio.stop();
+  assert.equal(cleared, 17);
+});
+
 test("interrupt gates buffered audio until the next reply, including rapid commands", async t => {
   const { audio, peers, outputs, requests } = lab(t);
   await audio.start("Channel audio", channel);
   const [peer] = peers;
   assert.deepEqual(outputs, ["speakers"]);
-  audio.update(100);
+  audio.context.currentTime = 0.1;
+  audio.update();
   assert.ok(audio.weights.closed < 0.1);
   const { receiver, source, analyser, controls: { speak, interrupt } } = audio.current;
   assert.ok(receiver.muted && receiver.srcObject);
@@ -110,7 +136,8 @@ test("interrupt gates buffered audio until the next reply, including rapid comma
   speak("Hello");
   peer.emit("interrupted");
   peer.emit("agent_speech_start"); // old start before the second interrupt
-  audio.update(100);
+  audio.context.currentTime = 0.2;
+  audio.update();
   assert.equal(audio.weights, rest);
   await setImmediate();
   assert.deepEqual(requests, [
@@ -123,10 +150,12 @@ test("interrupt gates buffered audio until the next reply, including rapid comma
   peer.emit("agent_speech_start");
   assert.equal(peer.track.enabled, true);
   assert.equal(source.output, analyser);
-  audio.update(100);
+  audio.context.currentTime = 0.3;
+  audio.update();
   assert.ok(audio.rms > 0);
   peer.emit("interrupted");
-  audio.update(100);
+  audio.context.currentTime = 0.4;
+  audio.update();
   assert.equal(audio.rms, 0);
   assert.equal(audio.weights, rest);
   audio.stop();

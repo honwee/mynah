@@ -98,9 +98,9 @@ async function loadModel(file) {
   };
 }
 
-export function createStage(canvas) {
-  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: true });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+export function createStage(canvas, lowResolution = false) {
+  const renderer = new THREE.WebGLRenderer({ canvas, alpha: true, antialias: !lowResolution });
+  renderer.setPixelRatio(Math.min(devicePixelRatio, lowResolution ? 0.7 : 2));
   const scene = new THREE.Scene();
   const camera = new THREE.PerspectiveCamera(26);
   scene.add(new THREE.HemisphereLight(0xffffff, 0xb1a3db, 1.55));
