@@ -6,13 +6,16 @@ import { rest } from "./visemes.mjs";
 
 const channel = { slug: "test", token: "visitor" };
 
-function lab(t, { config = { audio_only: true }, ice = "complete", command = { code: 0 } } = {}) {
+function lab(t, {
+  config = { audio_only: true }, ice = "complete", offer = { sdp: "answer", sessionid: "sid" },
+  command = { code: 0 }, commandStatus = 200,
+} = {}) {
   const requests = [], peers = [], outputs = [], changes = [];
   t.mock.method(globalThis, "fetch", async (path, { body }) => {
     requests.push([path, body && JSON.parse(body)]);
-    const reply = path.endsWith("/config") ? config :
-      path === "/channel/offer" ? { sdp: "answer", sessionid: "sid" } : command;
-    return { ok: true, json: () => reply };
+    if (path.endsWith("/config")) return { ok: true, json: () => config };
+    if (path === "/channel/offer") return { ok: true, json: () => ({ ...offer }) };
+    return { ok: commandStatus === 200, status: commandStatus, json: () => command };
   });
   globalThis.RTCPeerConnection = class {
     iceGatheringState = ice;
@@ -26,7 +29,8 @@ function lab(t, { config = { audio_only: true }, ice = "complete", command = { c
     }
     createOffer() { return { type: "offer", sdp: "audio" }; }
     setLocalDescription(offer) { this.localDescription = offer; }
-    setRemoteDescription() {
+    setRemoteDescription(description) {
+      assert.deepEqual(description, { type: "answer", sdp: "answer" });
       this.ontrack({ track: this.track });
       this.dc.onopen();
     }
@@ -163,6 +167,72 @@ test("interrupt gates buffered audio until the next reply, including rapid comma
   assert.equal(receiver.srcObject, null);
   assert.equal(source.output, null);
   assert.ok(analyser.disconnected);
+});
+
+test("the session token goes only to controls for its own connection", async t => {
+  const offer = { sdp: "answer", sessionid: "sid", session_token: "private" };
+  const { audio, peers, requests, changes } = lab(t, { offer });
+  await audio.start("Channel audio", channel);
+  const old = audio.current.controls;
+  old.speak("Hello");
+  old.interrupt();
+  await setImmediate();
+  const session = { sessionid: "sid", session_token: "private" };
+  assert.deepEqual(requests, [
+    ["/channel/test/config", undefined],
+    ["/channel/offer", { ...channel, sdp: "audio", type: "offer" }],
+    ["/human", { ...session, type: "echo", interrupt: true, text: "Hello" }],
+    ["/interrupt_talk", session],
+  ]);
+
+  old.speak("Queued");
+  peers[0].dc.onclose();
+  assert.equal(audio.current, null);
+  delete offer.session_token;
+  await audio.start("Channel audio", channel);
+  old.interrupt();
+  audio.current.controls.interrupt();
+  await setImmediate();
+  assert.deepEqual(requests.slice(4), [
+    ["/channel/test/config", undefined],
+    ["/channel/offer", { ...channel, sdp: "audio", type: "offer" }],
+    ["/interrupt_talk", { sessionid: "sid" }],
+  ]);
+  assert.doesNotMatch(JSON.stringify(changes), /private/);
+  audio.stop();
+});
+
+test("an offer token without a session ID cannot enable controls", async t => {
+  const offer = { sdp: "answer", session_token: "private" };
+  const { audio, peers, changes } = lab(t, { offer });
+  await audio.start("Channel audio", channel);
+  assert.equal(audio.current, null);
+  assert.ok(peers[0].closed);
+  assert.deepEqual(changes.at(-1), ["Idle", "Missing session ID."]);
+});
+
+test("an unauthorized control stops the session without displaying the response body", async t => {
+  const offer = { sdp: "answer", sessionid: "sid", session_token: "private" };
+  const { audio, requests, changes } = lab(t, { offer, commandStatus: 401, command: { msg: "private" } });
+  await audio.start("Channel audio", channel);
+  const { controls } = audio.current;
+  controls.interrupt();
+  controls.speak("Queued");
+  await setImmediate();
+  controls.speak("Stale");
+  await setImmediate();
+  assert.equal(audio.current, null);
+  assert.deepEqual(changes.at(-1), ["Idle", "Channel request failed (HTTP 401)."]);
+  assert.equal(requests.length, 3);
+});
+
+test("authenticated command errors cannot echo the session token", async t => {
+  const offer = { sdp: "answer", sessionid: "sid", session_token: "private" };
+  const { audio, changes } = lab(t, { offer, command: { code: 1, msg: "bad token private" } });
+  await audio.start("Channel audio", channel);
+  audio.current.controls.interrupt();
+  await setImmediate();
+  assert.deepEqual(changes.at(-1), ["Idle", "Channel command failed."]);
 });
 
 test("a failed command releases both playback sinks and cancels queued commands", async t => {

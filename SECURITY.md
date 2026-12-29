@@ -19,11 +19,27 @@ cored has **two HTTP surfaces** with different trust levels:
 
 | Surface | Default bind | Auth | Notes |
 |---|---|---|---|
-| Visitor (`/offer`, `/human`, `/interrupt_talk`, `/channel/*`) | `:8020` / `:8443` | none (channels support token / domain / CIDR) | every accepted offer consumes GPU-backed session capacity |
+| Visitor (`/offer`, `/human`, `/interrupt_talk`, `/channel/*`) | `:8020` / `:8443` | optional session tokens for controls, separate channel admission rules | worker-backed offers consume GPU capacity |
 | Admin (`/api/v1/*`, console) | `127.0.0.1:9080` | Bearer JWT | binds loopback by default — keep it that way, or front with your own TLS + network controls |
 
 Hardening notes:
 
+- **Enable `--require-session-token` on cored** after updating your clients.
+  It defaults to off for compatibility. Session IDs are sequential and easy to
+  guess. With the flag off, anyone who can reach the visitor API and knows a
+  live ID can control that session, including a console playground session.
+  With the flag on, each successful `/offer` or `/channel/offer` returns a fresh
+  `session_token` alongside `sessionid`, including for audio-only channels.
+  Send both fields in the JSON body of `/human`, `/interrupt_talk`,
+  `/is_speaking`, `/action` and `/set_audiotype`. Missing, invalid and expired
+  credentials return HTTP 401. Playground sessions have no visitor token.
+  Channel admission rules still govern `/channel/offer`. The channel `token`
+  cannot authorize controls, and raw `/offer` remains open.
+- **Protect the session token as a bearer credential.** Use HTTPS, keep it
+  in memory only and discard it on disconnect or failed negotiation. Keep
+  tokens out of URLs, browser storage, events and logs, including proxy
+  request and response body logs. cored keeps only a SHA-256 digest for the
+  lifetime of the session. Reconnect with a new offer to get a new token.
 - **Keep worker ports private.** Compose uses host networking. The inference
   gRPC workers (`[::]`) and EdgeTTS HTTP (`0.0.0.0`) listen on all interfaces
   by default and do not authenticate callers. On a single host, set

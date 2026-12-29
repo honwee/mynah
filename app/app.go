@@ -123,6 +123,7 @@ func Main(opts Options) {
 		workerPool      = flag.String("worker-pool", "", "dynamic avatar worker pool as host:startPort-endPort (e.g. 127.0.0.1:9414-9419). cored probes the range and joins whichever workers answer, so the pool can grow/shrink without a restart. Mutually exclusive with --worker")
 		adminTLS        = flag.String("admin-tls-listen", "", "HTTPS admin listen address (e.g. :9443); reuses --tls-cert/--tls-key. Use for remote console access over the public internet")
 		visitorRate     = flag.Int("visitor-rate-limit", 30, fmt.Sprintf("per-IP requests/min shared by /offer, /channel/offer, /human, /interrupt_talk, /set_audiotype and /action. /is_speaking has a separate limit of %d requests/min per IP. 0 disables both limits. See SECURITY.md before exposing cored directly to the internet", signaling.SpeakingPollsPerMinute))
+		requireToken    = flag.Bool("require-session-token", false, "issue a session_token on visitor offers and require it alongside sessionid on visitor controls")
 		qwenRTURL       = flag.String("qwen-rt-url", "", "Qwen-Audio realtime WebSocket base URL (wss://<workspace>.<region>.maas.aliyuncs.com/api-ws/v1/realtime); with --qwen-rt-key, chat turns run speech-to-speech against the cloud model instead of the local LLM+TTS pipeline (experimental)")
 		qwenRTKey       = flag.String("qwen-rt-key", "", "DashScope API key for --qwen-rt-url (or set QWEN_RT_KEY)")
 		qwenRTModel     = flag.String("qwen-rt-model", "qwen-audio-3.0-realtime-flash", "Qwen realtime model id")
@@ -758,6 +759,7 @@ func Main(opts Options) {
 	}
 	srv := signaling.New(mgr, *webDir, chReg)
 	srv.SetRateLimit(*visitorRate)
+	srv.SetRequireSessionToken(*requireToken)
 	srv.SetChromaSource(func() config.Chroma { return cfgMgr.Current().Avatar.Chroma })
 
 	// Admin/control plane on its own listener, network-isolated from visitors.

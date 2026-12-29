@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"strings"
@@ -134,6 +135,33 @@ func checkLifecycleReconnect(t *testing.T, m *Manager, offer string) {
 	}
 }
 
+func TestVisitorReconnectRotatesToken(t *testing.T) {
+	m, _ := newLifecycleManager(t)
+	offer := lifecycleOffer(t)
+	var previous string
+	for _, required := range []bool{true, true, false} {
+		_, id, token, err := m.CreateVisitor(offer, "", nil, nil, required)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := m.Get(id)
+		if s == nil || id == "" || (token != "") != required || m.GetWithToken(id, previous) != nil {
+			t.Fatal("unexpected session or stale capability on reconnect")
+		}
+		if required {
+			if m.GetWithToken(id, token) != s || s.tokenDigest == nil || *s.tokenDigest != sha256.Sum256([]byte(token)) {
+				t.Fatal("session was not registered with the token digest")
+			}
+		} else if s.tokenDigest != nil {
+			t.Fatal("legacy session has a capability")
+		}
+		if !m.KickSession(id) || s.tokenDigest != nil || m.GetWithToken(id, token) != nil {
+			t.Fatal("capability survived teardown")
+		}
+		previous = token
+	}
+}
+
 func TestUnresolvedAvatarRejectedBeforeDispatch(t *testing.T) {
 	for _, id := range []string{"unknown", "bake:missing", "trained:missing"} {
 		t.Run(id, func(t *testing.T) {
@@ -208,16 +236,16 @@ func TestWorkerSessionTeardown(t *testing.T) {
 					<-stream.ctx.Done() // only RPC cancellation can unblock Send
 				}
 			}
-			_, id, err := m.CreateFromOfferChannel(offer, sid, &ClientBundle{}, func() {
+			_, id, token, err := m.CreateVisitor(offer, sid, &ClientBundle{}, func() {
 				if releases.Add(1) == 1 {
 					close(released)
 				}
-			})
+			}, true)
 			if err != nil {
 				t.Fatal(err)
 			}
 			s := m.Get(id)
-			if cause != "immediate EOF" && s == nil {
+			if cause != "immediate EOF" && (s == nil || m.GetWithToken(id, token) != s) {
 				t.Fatal("session missing before teardown")
 			}
 			switch cause {
@@ -255,6 +283,9 @@ func TestWorkerSessionTeardown(t *testing.T) {
 			if stream.ctx.Err() == nil || (s != nil && s.peer.PC.ConnectionState() != webrtc.PeerConnectionStateClosed) {
 				t.Fatal("stream or peer still open after release")
 			}
+			if m.GetWithToken(id, token) != nil || (s != nil && s.tokenDigest != nil) {
+				t.Fatal("capability survived worker release")
+			}
 			checkLifecycleReconnect(t, m, offer)
 			if m.KickSession(id) || releases.Load() != 1 || stream.closes.Load() != 1 {
 				t.Fatalf("quota releases=%d, worker closes=%d", releases.Load(), stream.closes.Load())
@@ -283,16 +314,20 @@ func TestWorkerSessionCreateRollback(t *testing.T) {
 				return ""
 			})
 			var releases atomic.Int32
-			_, _, err := m.CreateFromOfferChannel(tc.sdp, m.NextSessionID(), &ClientBundle{}, func() { releases.Add(1) })
+			sid := m.NextSessionID()
+			_, _, token, err := m.CreateVisitor(tc.sdp, sid, &ClientBundle{}, func() { releases.Add(1) }, true)
 			m.SetMouthParams(nil)
 			if err == nil || (tc.startErr != nil && !errors.Is(err, tc.startErr)) {
 				t.Fatalf("unexpected create result: %v", err)
+			}
+			if token != "" || m.Get(sid) != nil {
+				t.Fatal("failed negotiation issued a capability or registered a session")
 			}
 			if stream.ctx.Err() == nil || stream.closes.Load() != 1 {
 				t.Fatalf("incomplete worker cleanup: context=%v closes=%d", stream.ctx.Err(), stream.closes.Load())
 			}
 			checkLifecycleReconnect(t, m, offer)
-			// Signaling owns rollback when CreateFromOfferChannel fails.
+			// Signaling owns rollback when creation fails.
 			if releases.Load() != 0 {
 				t.Fatalf("failed create invoked the quota callback %d times", releases.Load())
 			}

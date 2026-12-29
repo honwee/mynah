@@ -7,6 +7,9 @@ package session
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,6 +89,9 @@ type Session struct {
 
 	createdAt time.Time
 	turns     atomic.Int64
+
+	// Guarded by mgr.mu once published. Nil for playground and legacy sessions.
+	tokenDigest *[sha256.Size]byte
 
 	histMu  sync.Mutex
 	history []llm.Message // chat history (user/assistant turns)
@@ -594,10 +600,27 @@ func (m *Manager) Get(id string) *Session {
 	return m.sessions[id]
 }
 
+// GetWithToken authorizes only a live visitor session. Session lookup and
+// verification share the lock with removal, so there is no separate token
+// registry to expire or keep in sync.
+func (m *Manager) GetWithToken(id, token string) *Session {
+	digest := sha256.Sum256([]byte(token))
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.sessions[id]
+	if s == nil || s.tokenDigest == nil || subtle.ConstantTimeCompare(digest[:], s.tokenDigest[:]) != 1 {
+		return nil
+	}
+	return s
+}
+
 func (m *Manager) remove(id string) {
 	m.mu.Lock()
 	s := m.sessions[id]
 	delete(m.sessions, id)
+	if s != nil {
+		s.tokenDigest = nil
+	}
 	m.mu.Unlock()
 	// Only the first remover owns teardown. Keep the worker busy until
 	// the stream and peer have been closed, even if another remover races us.
@@ -615,11 +638,10 @@ func (m *Manager) nextID() string {
 	return fmt.Sprintf("%06d", 100000+n)
 }
 
-// CreateFromOffer builds a session for a WebRTC offer and returns the answer
-// SDP. The session reads the manager's live global clients (default :8020
-// visitor + admin playground).
+// CreateFromOffer uses the manager's live clients without issuing a visitor
+// token (e.g. the admin playground).
 func (m *Manager) CreateFromOffer(offerSDP string) (answerSDP, sessionID string, err error) {
-	return m.create(offerSDP, "", nil, nil)
+	return m.create(offerSDP, "", nil, nil, nil)
 }
 
 // NextSessionID mints a session id up front, so a channel offer can reserve its
@@ -631,10 +653,22 @@ func (m *Manager) NextSessionID() string { return m.nextID() }
 // NextSessionID). On success, onRelease frees the channel's slot exactly once
 // when the session ends. On error the caller still owns the reservation.
 func (m *Manager) CreateFromOfferChannel(offerSDP, wantID string, bundle *ClientBundle, onRelease func()) (answerSDP, sessionID string, err error) {
-	return m.create(offerSDP, wantID, bundle, onRelease)
+	return m.create(offerSDP, wantID, bundle, onRelease, nil)
 }
 
-func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onRelease func()) (answerSDP, sessionID string, err error) {
+// CreateVisitor handles raw offers (empty wantID and nil bundle) and channel
+// offers (same reservation contract as CreateFromOfferChannel). Only the
+// caller receives the token, and only after successful negotiation.
+func (m *Manager) CreateVisitor(offerSDP, wantID string, bundle *ClientBundle, onRelease func(), requireToken bool) (answerSDP, sessionID, token string, err error) {
+	var tokenOut *string
+	if requireToken {
+		tokenOut = &token
+	}
+	answerSDP, sessionID, err = m.create(offerSDP, wantID, bundle, onRelease, tokenOut)
+	return answerSDP, sessionID, token, err
+}
+
+func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onRelease func(), tokenOut *string) (answerSDP, sessionID string, err error) {
 	sessionID = wantID
 	if sessionID == "" {
 		sessionID = m.nextID()
@@ -654,7 +688,7 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 		}
 		s.peer = peer
 		s.replies = mediaenc.NewReplyPacer(peer.Audio)
-		return s.negotiate(offerSDP, nil)
+		return s.negotiate(offerSDP, nil, tokenOut)
 	}
 
 	// Resolve the effective avatar FIRST: it decides which engine can serve this
@@ -734,12 +768,12 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 	}
 	return s.negotiate(offerSDP, &pb.SessionSpec{SessionId: sessionID, AvChunks: true,
 		AvatarId: avatarID, CondImage: condImage,
-		IdleLocal: s.idle != nil, VideoCodec: s.videoCodec})
+		IdleLocal: s.idle != nil, VideoCodec: s.videoCodec}, tokenOut)
 }
 
 // Both media paths share the same conversation and peer lifecycle. Only a
 // worker-backed session has a SessionSpec and waits for engine readiness.
-func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, string, error) {
+func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec, tokenOut *string) (string, string, error) {
 	m, sessionID, peer, bundle := s.mgr, s.ID, s.peer, s.bundle
 	s.fsm = newConvFSM(func(ev Event) {
 		s.emitEvent(ev)
@@ -940,6 +974,13 @@ func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, stri
 		return "", "", fmt.Errorf("answer: %w", err)
 	}
 
+	// Both media paths reach this point only after Answer succeeds. Publish
+	// the digest with the session, keeping the bearer token off Session.
+	if tokenOut != nil {
+		*tokenOut = rand.Text()
+		digest := sha256.Sum256([]byte(*tokenOut))
+		s.tokenDigest = &digest
+	}
 	m.mu.Lock()
 	m.sessions[sessionID] = s
 	m.mu.Unlock()

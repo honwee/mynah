@@ -155,6 +155,7 @@ var MynahSDK = (() => {
     429: ["当前访问人数较多", "频道已达并发上限，请稍后再试。"],
     503: ["数字人正忙", "当前所有数字人都在通话中，请稍后再试。"]
   };
+  var sessionTokens = /* @__PURE__ */ new WeakMap();
   var Mynah = class {
     /**
      * @param {object} opts
@@ -288,9 +289,19 @@ var MynahSDK = (() => {
           offerError = { kind: "offer", status: res.status, title, message };
           throw Object.assign(new Error(message), { status: res.status, title });
         }
-        const ans = await res.json();
+        let ans;
+        try {
+          ans = await res.json();
+        } catch (e) {
+          if (e?.name === "AbortError") throw e;
+          throw new Error("无法解析连接应答");
+        }
         if (signal.aborted) return;
+        if (!ans?.sessionid) throw new Error("连接应答缺少会话 ID");
         this.sessionId = ans.sessionid;
+        if (typeof ans.session_token === "string" && ans.session_token) {
+          sessionTokens.set(this, ans.session_token);
+        }
         await pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
         if (!signal.aborted) return this;
       } catch (e) {
@@ -369,6 +380,7 @@ var MynahSDK = (() => {
       this._pc = null;
       this._dc = null;
       this.sessionId = null;
+      sessionTokens.delete(this);
       this.micOn = false;
       stopTracks(this._micStream);
       this._micStream = null;
@@ -407,12 +419,7 @@ var MynahSDK = (() => {
       return this._human(text, "echo");
     }
     interrupt() {
-      if (!this.sessionId) return Promise.resolve();
-      return fetch(`${this.endpoint}/interrupt_talk`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ sessionid: this.sessionId })
-      });
+      return postControl(this, "/interrupt_talk");
     }
     /** 开关麦克风采集（轨道级静音，不重协商）。 */
     mic(on) {
@@ -424,12 +431,8 @@ var MynahSDK = (() => {
       return this.micOn;
     }
     _human(text, type) {
-      if (!this.sessionId || !text) return Promise.resolve();
-      return fetch(`${this.endpoint}/human`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text, type, interrupt: true, sessionid: this.sessionId })
-      });
+      if (!text) return Promise.resolve();
+      return postControl(this, "/human", { text, type, interrupt: true });
     }
     // ---- DataChannel ---------------------------------------------------------
     _dcOpen() {
@@ -487,6 +490,17 @@ var MynahSDK = (() => {
       if (this._dcOpen()) this._dc.send(JSON.stringify(msg));
     }
   };
+  function postControl(client, path, body = {}) {
+    if (!client.sessionId) return Promise.resolve();
+    body.sessionid = client.sessionId;
+    const token = sessionTokens.get(client);
+    if (token) body.session_token = token;
+    return fetch(client.endpoint + path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+  }
   function stopTracks(stream) {
     stream?.getTracks().forEach((t) => {
       try {

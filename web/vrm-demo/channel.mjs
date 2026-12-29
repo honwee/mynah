@@ -6,7 +6,8 @@ export async function connectChannel({ slug, token }, signal, { track, ready, mu
       body: JSON.stringify(body),
     } : { signal });
     if (!response.ok) throw new Error(`Channel request failed (HTTP ${response.status}).`);
-    return response.json();
+    try { return await response.json(); }
+    catch { throw new Error("Invalid channel response."); }
   }
 
   const config = await request(`/channel/${encodeURIComponent(slug)}/config`);
@@ -14,7 +15,11 @@ export async function connectChannel({ slug, token }, signal, { track, ready, mu
   if (config.audio_only !== true) throw new Error("Choose a published audio-only channel.");
 
   const pc = new RTCPeerConnection({ iceServers: [] });
-  signal.addEventListener("abort", () => pc.close(), { once: true });
+  let session;
+  signal.addEventListener("abort", () => {
+    session = null;
+    pc.close();
+  }, { once: true });
   const dc = pc.createDataChannel("chat", { ordered: true });
   pc.addTransceiver("audio", { direction: "recvonly" });
   const disconnected = () => {
@@ -51,6 +56,11 @@ export async function connectChannel({ slug, token }, signal, { track, ready, mu
   const { type, sdp } = pc.localDescription;
   const answer = await request("/channel/offer", { type, sdp, slug, token });
   if (signal.aborted) return;
+  if (!answer?.sessionid) throw new Error("Missing session ID.");
+  session = { sessionid: answer.sessionid };
+  if (typeof answer.session_token === "string" && answer.session_token) {
+    session.session_token = answer.session_token;
+  }
 
   // Both commands call Session.Interrupt. Wait for each ordered interruption
   // before accepting a speech start, even if a canceled start is in flight.
@@ -62,8 +72,12 @@ export async function connectChannel({ slug, token }, signal, { track, ready, mu
     interrupts++;
     pending = pending.then(async () => {
       if (signal.aborted) return;
-      const result = await request(path, { sessionid: answer.sessionid, ...fields });
-      if (result.code !== 0) throw new Error(result.msg || "Channel command failed.");
+      const result = await request(path, { ...session, ...fields });
+      if (signal.aborted) return;
+      if (result.code !== 0) {
+        // A server error may echo the command body. Keep authenticated errors generic.
+        throw new Error((!session.session_token && result.msg) || "Channel command failed.");
+      }
     }).catch(error => {
       if (!signal.aborted) fail(error.message);
     });
