@@ -12,8 +12,8 @@ title: Agent 接入（DeepSeek Harness 插件）
 
 | 工具 | 作用 | 需管理员登录 |
 |---|---|---|
-| `mynah_speak` | 让数字人说 `text`；`echo` 原话或 `chat` 走 Mynah 大脑；默认排在当前句后面说，`interrupt=true` 才打断 | 否 |
-| `mynah_action` | 做动作，如 `wave` 挥手 | 否 |
+| `mynah_speak` | 朗读 `text`（`echo`）或向 Mynah 大脑提问（`chat`） | 否 |
+| `mynah_action` | 播放视频形象已有的动作，如 `wave` 挥手 | 否 |
 | `mynah_interrupt` | 闭嘴 | 否 |
 | `mynah_sessions` | 在线会话及 id | 是 |
 | `mynah_channels` | 已发布频道、链接、可用动作 | 是 |
@@ -38,7 +38,9 @@ dsh plugin --profile web add dsh-plugin-mynah
     password: "********"
 ```
 
-打开一个频道页点「开始对话」，然后对 Agent 说："找到在线的 Mynah 会话，挥个手，自我介绍，然后汇报系统健康状态。"
+当 `--require-session-token` 关闭（默认）时，打开一个有 `wave` 动作的视频频道，点「开始对话」，然后对 Agent 说「找到在线的 Mynah 会话，挥个手，自我介绍，然后汇报系统健康状态。」
+
+启用该开关后，仅有会话 ID 就不够了。管理端会话列表（`GET /api/v1/sessions`）会返回 ID，但不包含 `session_token`。要让数字人说话、挥手或打断发言，接入方必须同时传入 `sessionid` 和该会话的 offer 应答中的 `session_token`。管理员 JWT 和频道访问令牌都不能用于这些控制操作。
 
 ## 实测延迟
 
@@ -46,4 +48,4 @@ dsh plugin --profile web add dsh-plugin-mynah
 
 ## 其它 Agent 框架
 
-插件只是五个 HTTP 路由的薄封装，移植到别的框架是一个下午的事。见[嵌入第 3 层](./embed#第-3-层-裸-http)。
+offer 和会话控制请求的格式见[嵌入第 3 层](./embed#第-3-层-裸-http)。

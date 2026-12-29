@@ -4,7 +4,7 @@ title: 嵌入访客组件 / SDK
 
 # 嵌入访客组件 / SDK
 
-三个层次，从零代码到完全可控。
+标准访客页和 SDK 都会请求视频。[纯音频频道](./channels#audio-only)请使用 VRM 实验室或自定义 WebRTC 客户端。
 
 ## 第 0 层：一个链接
 
@@ -12,21 +12,23 @@ title: 嵌入访客组件 / SDK
 
 ## 第 1 层：iframe
 
+以下示例假设访客端已在 `8443` 端口启用 [HTTPS](./deploy#tls)。请替换成实际的访客端地址。
+
 ```html
 <iframe src="https://your-mynah:8443/channel/sales?k=TOKEN"
         allow="microphone; autoplay" style="width:100%;height:100vh;border:0"></iframe>
 ```
 
-在发布管理里把频道限制到你的域名，别人就嵌不了。`allow` 属性必须有，否则浏览器会在 iframe 里禁掉麦克风。
+在发布管理里设置频道的域名白名单，限制哪些来源可以提交 offer。`allow` 属性允许 iframe 请求麦克风权限。
 
 ## 第 2 层：SDK
 
-浏览器 SDK 由你自己的 cored 提供，地址 `/sdk/mynah.js`（全局 `MynahSDK`，压缩版 `/sdk/mynah.min.js`；旧名 `/sdk/personalive.js` 仍可用），源码在 `web/sdk/`，也可当 ES 模块用。仓库自带一个可运行示例 `/sdk-example.html`。它把数字人渲染进任意元素，把绿幕抠成透明画布，并暴露事件和**能力**，让数字人能在你的页面里做事。
+使用默认的 `--web web/user` 时，cored 提供浏览器 SDK `/sdk/mynah.js`（全局变量 `MynahSDK`）、压缩版 `/sdk/mynah.min.js` 和可运行的示例 `/sdk-example.html`。旧名 `/sdk/personalive.js` 仍可用。ES 模块源码在 `web/sdk/`。SDK 把数字人渲染进页面元素，把绿幕抠成透明画布，并暴露事件和**能力**，让数字人能在你的页面里做事。
 
 ```html
 <div id="stage" style="width:480px;height:720px"></div>
 <script src="https://your-mynah:8443/sdk/mynah.js"></script>
-<script>
+<script type="module">
   const human = new MynahSDK.Mynah({
     endpoint: "https://your-mynah:8443",
     slug: "sales",        // 已发布的频道
@@ -40,10 +42,12 @@ title: 嵌入访客组件 / SDK
   human.on("user",     ({ text }) => console.log("访客:", text));
   human.on("state",    (s) => console.log(s.state));   // idle | listening | thinking | speaking
   await human.connect();
-  human.say("您好，欢迎光临。");          // 原话播报
-  human.ask("今天有什么优惠？");          // 走 LLM + 知识库
+  await human.say("您好，欢迎光临。");    // 原话播报
+  // 也可以用 human.ask("今天有什么优惠？") 向配置好的对话大脑提问。
 </script>
 ```
+
+SDK 的 `token` 参数用于频道准入，值来自分享链接的 `?k=` 参数。如果 offer 应答包含 `session_token`，SDK 会在当前连接期间将它保存在内存中，调用 `say()`、`ask()` 和 `interrupt()` 时自动发送。
 
 ### 接口
 
@@ -77,8 +81,8 @@ human.ability({
 同样的事，声明式写法：
 
 ```html
-<script type="module" src="/sdk/mynah.js"></script>
-<mynah-avatar endpoint="https://your-mynah:8443" slug="sales" mic>
+<script defer src="https://your-mynah:8443/sdk/mynah.js"></script>
+<mynah-avatar endpoint="https://your-mynah:8443" slug="sales" token="TOKEN">
   <mynah-ability name="goto_page" description="打开大屏上的某个页面"
                        parameters='{"type":"object","properties":{"page":{"type":"string"}}}'></mynah-ability>
 </mynah-avatar>
@@ -86,8 +90,12 @@ human.ability({
 
 ## 第 3 层：裸 HTTP
 
-非浏览器客户端只需五个路由：`POST /offer`（或带 `slug` 和 `token` 的 `/channel/offer`）、`/human`、`/interrupt_talk`、`/is_speaking`、`/action`。请求体见 [README](https://github.com/honwee/mynah#integration--api)。全部开了 CORS。
+1. **建立会话。** 调用 `POST /offer`，在 JSON 请求体中发送 WebRTC offer 的 `"type":"offer"` 和 `sdp`。已发布的频道用 `POST /channel/offer`，另传 `slug`，令牌模式还要传 `token`。
+2. **读取应答。** 两个接口成功时都在 JSON 顶层返回 `"type":"answer"`、`sdp` 和 `sessionid`。若 cored 启用了 [`--require-session-token`](./deploy#要求访客提供会话令牌)（默认关闭），两者还会返回 `session_token`。`GET /channel/{slug}/config` 返回的公开展示配置也是未经包装的 JSON。
+3. **控制会话。** 向 `/human`、`/interrupt_talk`、`/is_speaking`、`/action` 和 `/set_audiotype`（占位接口）发送 POST 请求时，在 JSON 请求体中传入 `sessionid`。若应答中有 `session_token`，五个接口都要一并传入。启用校验后，凭证缺失、无效或已过期时返回 HTTP 401。
+
+例如，轮询 `POST /is_speaking` 时，请求体可写成 `{"sessionid":"100001","session_token":"…"}`，填入应答中的实际值。数字人没有说话时返回 `{"code":0,"data":false}`，鉴权失败时返回 `{"code":-1,"msg":"invalid session token"}`。解析 JSON 前请先检查 HTTP 状态码，触发限流时可能收到纯文本的 HTTP 429 响应。
 
 ## Agent
 
-LLM Agent 也只是另一种客户端。[DeepSeek Harness 插件](./agents)把这几个路由包成工具，Agent 可以让数字人说话、挥手、汇报。
+Agent 工具及其会话权限要求见 [DeepSeek Harness 插件指南](./agents)。

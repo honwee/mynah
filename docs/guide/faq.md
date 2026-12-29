@@ -8,7 +8,7 @@ title: FAQ
 
 **The page says the microphone is unavailable.** Browsers only expose the microphone on a secure origin. Use the HTTPS port (8443 / 8455), accept the self-signed certificate or install a real one ([Deploy → TLS](./deploy#tls)). `http://127.0.0.1` also counts as secure for local testing.
 
-**"engine busy" / "数字人正忙".** One avatar worker serves one session. Either wait, add workers (本地服务 → engine pool), or raise capacity with a bigger GPU. The playground competes with visitors for the same workers.
+**"all avatars busy" / "数字人正忙" (HTTP 503).** No compatible avatar worker is free for this video session. Check that the required engine is running. Wait for a session to end or add a worker for that engine under **本地服务 → 引擎池组合** (Services → Engine pool). The playground shares the pool with visitors.
 
 **Where is the admin password?** Printed once in the cored log when the database is first initialized: `docker compose logs cored | grep "initial admin"`. You must change it on first login.
 
@@ -22,19 +22,19 @@ title: FAQ
 
 ## Using it
 
-**How many people can talk to it at once?** As many workers as fit in VRAM: about one per 2 GB with wav2lipLS, one per 7–8 GB with MuseTalk or FlashHead, plus ASR. A 24 GB card runs 2–3 concurrent quality sessions. The console does the arithmetic and enforces channel caps.
+**How many people can talk to it at once?** Each channel allows up to `max_concurrent` simultaneous sessions. Video also requires one compatible [avatar worker](./hardware) per session. [Audio-only channels](./channels#audio-only) skip the worker quota. Both modes return HTTP 429 (`channel at capacity`) when the channel is full.
 
-**Can it run with no GPU?** cored and the console can. The avatar worker needs a GPU somewhere; rent one by the hour and point `AVATAR_ADDR` at it ([Quickstart, path C](./quickstart#path-c-no-gpu)).
+**Can it run without a server GPU?** The [VRM preview](./quickstart#preview) runs in the browser without cored. The [live VRM lab](./quickstart#live) needs cored, PostgreSQL and a speech provider, and can run with an empty avatar worker pool. For video, point `AVATAR_ADDR` at a [remote worker](./quickstart#path-c-no-gpu) in dev Compose.
 
 **How do I give it my company's knowledge?** Upload `.txt` / `.md` to a [knowledge base](./knowledge) and enable RAG. It answers from your documents; it can still be wrong, so test with 检索测试 and keep the system prompt honest about limits.
 
 **Does it work on phones?** Yes, in the mobile browser, no app. Microphone permission is asked on first use.
 
-**Can I put it in my own website?** Yes: iframe, SDK, or custom element. See [Embed](./embed).
+**Can I put it in my own website?** For video, [embed the visitor page or use the SDK](./embed), including its custom element. Both request video. For [audio-only channels](./channels#audio-only), use the VRM lab or a custom WebRTC client.
 
-**Can it make gestures?** Avatars can carry baked one-shot clips (`wave` today). Visitors get a button, the SDK and agents get an API.
+**Can it make gestures?** The video channel page shows buttons for available baked gestures. Custom clients can call `POST /action` with `action`, `sessionid` and, if issued, `session_token`. The SDK has no gesture method. Audio-only sessions have no server-side clips.
 
-**Can I interrupt it?** Yes. Start talking; the turn detector notices and the avatar stops. From code, `interrupt()`.
+**Can I interrupt it?** With voice input enabled, you can interrupt by speaking. In the SDK, call `interrupt()`. The live VRM lab receives audio only, so use its **Interrupt** button.
 
 ## Licensing and business
 
