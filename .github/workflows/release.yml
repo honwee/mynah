@@ -23,7 +23,7 @@ jobs:
       - run: |
           CGO_ENABLED=0 GOOS=${{ matrix.goos }} GOARCH=${{ matrix.goarch }} \
             go build -trimpath -ldflags "-s -w" -o cored-${{ matrix.goos }}-${{ matrix.goarch }} ./cmd/cored
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: cored-${{ matrix.goos }}-${{ matrix.goarch }}
           generate_release_notes: true
