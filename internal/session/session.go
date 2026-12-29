@@ -90,8 +90,10 @@ type Session struct {
 	histMu  sync.Mutex
 	history []llm.Message // chat history (user/assistant turns)
 
-	venc *mediaenc.VideoEncoder
-	aenc *mediaenc.AudioEncoder
+	encMu     sync.Mutex // protects the pair and prevents publication after teardown
+	encClosed bool
+	venc      *mediaenc.VideoEncoder
+	aenc      *mediaenc.AudioEncoder
 
 	replies *mediaenc.ReplyPacer // audio-only channel: no engine or video
 
@@ -354,10 +356,11 @@ func (s *Session) PlayAction(id string) error {
 	if clip == nil {
 		return errors.New("unknown action " + id)
 	}
-	if s.venc == nil {
+	venc, _ := s.encoders()
+	if venc == nil {
 		return errors.New("session not ready")
 	}
-	return s.venc.PlayAction(clip)
+	return venc.PlayAction(clip)
 }
 
 // SetTurnModeSource wires the live console turn-mode selection (config group
@@ -596,20 +599,15 @@ func (m *Manager) remove(id string) {
 	m.mu.Lock()
 	s := m.sessions[id]
 	delete(m.sessions, id)
-	for _, w := range m.workers {
-		if w.busy == id {
-			w.busy = ""
-		}
-	}
 	m.mu.Unlock()
-	if s != nil {
-		// Map-delete under m.mu makes s non-nil for the first remover only, so
-		// the channel slot is released exactly once even across concurrent
-		// teardown paths (conn-failed, kick, explicit close).
-		if s.release != nil {
-			s.release()
-		}
-		s.close()
+	// Only the first remover owns teardown. Keep the worker busy until
+	// the stream and peer have been closed, even if another remover races us.
+	if s == nil {
+		return
+	}
+	s.close()
+	if s.release != nil {
+		s.release()
 	}
 }
 
@@ -631,8 +629,8 @@ func (m *Manager) NextSessionID() string { return m.nextID() }
 
 // CreateFromOfferChannel builds a session bound to a published channel's frozen
 // client bundle, under a caller-provided session id (wantID, from
-// NextSessionID). onRelease is called exactly once when the session ends (to
-// free the channel's concurrency slot).
+// NextSessionID). On success, onRelease frees the channel's slot exactly once
+// when the session ends. On error the caller still owns the reservation.
 func (m *Manager) CreateFromOfferChannel(offerSDP, wantID string, bundle *ClientBundle, onRelease func()) (answerSDP, sessionID string, err error) {
 	return m.create(offerSDP, wantID, bundle, onRelease)
 }
@@ -702,14 +700,14 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 	}
 	stream, err := worker.Client.AE.Session(ctx)
 	if err != nil {
-		m.releaseWorker(sessionID)
 		cancel()
+		m.releaseWorker(sessionID)
 		return "", "", fmt.Errorf("open engine session: %w", err)
 	}
 	peer, err := rtc.New(m.stun, m.codec())
 	if err != nil {
-		m.releaseWorker(sessionID)
 		cancel()
+		m.releaseWorker(sessionID)
 		return "", "", fmt.Errorf("new peer: %w", err)
 	}
 
@@ -793,7 +791,17 @@ func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, stri
 		}
 		s.turn = newTurnOrchestrator(s, m.turnDet, cfg)
 	}
-	s.onClose = func() { m.remove(sessionID) }
+	// The engine can reach EOF and the peer can fail while Answer is still
+	// gathering candidates. Wait for registration to transfer ownership of
+	// the quota, or cancellation if negotiation rolls back.
+	registered := make(chan struct{})
+	s.onClose = func() {
+		select {
+		case <-registered:
+			m.remove(sessionID)
+		case <-s.ctx.Done():
+		}
+	}
 
 	if s.qwenMode() && s.replies == nil {
 		// Pre-warm the realtime WebSocket so the first turn doesn't pay the
@@ -845,7 +853,7 @@ func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, stri
 				})
 			}
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
-			m.remove(sessionID)
+			s.onClose()
 		case webrtc.PeerConnectionStateDisconnected:
 			// A page refresh usually skips the clean close, and ICE takes ~30s
 			// to reach failed — meanwhile this session holds the single engine
@@ -859,7 +867,7 @@ func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, stri
 				case <-timer.C:
 					if peer.PC.ConnectionState() == webrtc.PeerConnectionStateDisconnected {
 						log.Printf("[session %s] disconnected >4s, releasing", sessionID)
-						m.remove(sessionID)
+						s.onClose()
 					}
 				}
 			}()
@@ -908,9 +916,7 @@ func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, stri
 	if spec != nil {
 		go s.recvLoop()
 		if err := s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Start{Start: spec}}); err != nil {
-			m.releaseWorker(sessionID)
-			s.cancel()
-			peer.Close()
+			s.close()
 			return "", "", fmt.Errorf("send sessionspec: %w", err)
 		}
 
@@ -926,17 +932,14 @@ func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, stri
 	}
 	answerSDP, err := peer.Answer(offerSDP)
 	if err != nil {
-		if spec != nil {
-			m.releaseWorker(sessionID)
-		}
-		s.cancel()
-		peer.Close()
+		s.close()
 		return "", "", fmt.Errorf("answer: %w", err)
 	}
 
 	m.mu.Lock()
 	m.sessions[sessionID] = s
 	m.mu.Unlock()
+	close(registered)
 	log.Printf("[session %s] created", sessionID)
 	return answerSDP, sessionID, nil
 }
@@ -1069,7 +1072,46 @@ func (s *Session) greet() {
 	}
 }
 
+// Take a snapshot before touching either encoder. Enqueueing media can
+// block until Close signals the pacer to stop.
+func (s *Session) encoders() (*mediaenc.VideoEncoder, *mediaenc.AudioEncoder) {
+	s.encMu.Lock()
+	defer s.encMu.Unlock()
+	return s.venc, s.aenc
+}
+
+func (s *Session) publishEncoders(v *mediaenc.VideoEncoder, a *mediaenc.AudioEncoder) bool {
+	s.encMu.Lock()
+	if s.encClosed {
+		s.encMu.Unlock()
+		v.Close()
+		a.Close()
+		return false
+	}
+	oldV, oldA := s.venc, s.aenc
+	s.venc, s.aenc = v, a
+	s.encMu.Unlock()
+	if oldV != nil { // repeated Ready
+		oldV.Close()
+		oldA.Close()
+	}
+	return true
+}
+
+func (s *Session) closeEncoders() {
+	s.encMu.Lock()
+	s.encClosed = true
+	v, a := s.venc, s.aenc
+	s.venc, s.aenc = nil, nil
+	s.encMu.Unlock()
+	if v != nil {
+		v.Close()
+		a.Close()
+	}
+}
+
 func (s *Session) recvLoop() {
+	defer s.onClose()
 	for {
 		sf, err := s.stream.Recv()
 		if err != nil {
@@ -1080,27 +1122,30 @@ func (s *Session) recvLoop() {
 		case *pb.ServerFrame_Ready:
 			r := x.Ready
 			log.Printf("[session %s] engine ready %dx%d@%dfps sr=%d idle_local=%v codec=%s",
-				s.ID, r.Width, r.Height, r.Fps, r.SampleRate, s.idle != nil, s.videoCodec)
+				s.ID, r.GetWidth(), r.GetHeight(), r.GetFps(), r.GetSampleRate(), s.idle != nil, s.videoCodec)
 			// Shared start barrier so video-frame-0 and audio-packet-0 are lip-synced.
 			gate := mediaenc.NewGate(2)
-			venc, err := mediaenc.NewVideoEncoder(s.peer.Video, int(r.Fps), s.ID, gate, s.idle, s.videoCodec)
+			venc, err := mediaenc.NewVideoEncoder(s.peer.Video, int(r.GetFps()), s.ID, gate, s.idle, s.videoCodec)
 			if err != nil {
 				log.Printf("[session %s] video encoder: %v", s.ID, err)
 				return
 			}
 			aenc, err := mediaenc.NewAudioEncoder(s.peer.Audio, s.ID, gate, s.silencePkt)
 			if err != nil {
+				venc.Close()
 				log.Printf("[session %s] audio encoder: %v", s.ID, err)
 				return
 			}
-			s.venc, s.aenc = venc, aenc
+			if !s.publishEncoders(venc, aenc) {
+				return
+			}
 			// Channel greeting: speak the opening line once, now that the
 			// encoders exist (audio chunks would be dropped before Ready).
 			s.greet()
 		case *pb.ServerFrame_Video:
 			// x.Video.Data is a complete VP8 frame (worker-side libvpx).
-			if s.venc != nil {
-				_ = s.venc.WriteFrame(x.Video.Data)
+			if venc, _ := s.encoders(); venc != nil {
+				_ = venc.WriteFrame(x.Video.Data)
 			}
 		case *pb.ServerFrame_Audio:
 			// x.Audio.PcmF32Le_16K now carries a worker-encoded Opus packet.
@@ -1112,15 +1157,15 @@ func (s *Session) recvLoop() {
 						s.ID, s.sinceTurnMs())
 				}
 			}
-			if s.aenc != nil {
-				_ = s.aenc.WriteOpus(pkt)
+			if _, aenc := s.encoders(); aenc != nil {
+				_ = aenc.WriteOpus(pkt)
 			}
 		case *pb.ServerFrame_SpeechEnd:
 			log.Printf("[session %s] speech end (gen=%d)", s.ID, x.SpeechEnd.Gen)
 			s.speaking.Store(false)
 			s.fsm.to(StateIdle, EvAgentSpeechEnd, "")
-			if s.venc != nil {
-				s.venc.SpeechEnd()
+			if venc, _ := s.encoders(); venc != nil {
+				venc.SpeechEnd()
 			}
 		case *pb.ServerFrame_Stats:
 			log.Printf("[session %s] stats: rtf=%.2f frames=%d",
@@ -1139,8 +1184,8 @@ func (s *Session) onKeyframeRequest() {
 		return
 	}
 	s.lastKF.Store(now)
-	if s.venc != nil {
-		s.venc.RequestKeyframe()
+	if venc, _ := s.encoders(); venc != nil {
+		venc.RequestKeyframe()
 	}
 	if s.speaking.Load() {
 		_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_SetAction{
@@ -1152,6 +1197,9 @@ func (s *Session) onKeyframeRequest() {
 func (s *Session) send(cf *pb.ClientFrame) error {
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
+	if err := s.ctx.Err(); err != nil {
+		return err
+	}
 	return s.stream.Send(cf)
 }
 
@@ -1448,11 +1496,12 @@ func (s *Session) Interrupt() {
 	}
 	_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Interrupt{Interrupt: &pb.Interrupt{}}})
 	// Drop the ~0.8s of buffered speech so the barge-in lands instantly.
-	if s.venc != nil {
-		s.venc.Flush()
+	venc, aenc := s.encoders()
+	if venc != nil {
+		venc.Flush()
 	}
-	if s.aenc != nil {
-		s.aenc.Flush()
+	if aenc != nil {
+		aenc.Flush()
 	}
 }
 
@@ -1460,21 +1509,26 @@ func (s *Session) IsSpeaking() bool { return s.speaking.Load() }
 
 func (s *Session) close() {
 	log.Printf("[session %s] closing", s.ID)
+	s.closeEncoders()
 	if s.stream != nil {
-		_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Close{Close: &pb.Close{}}})
+		// A stalled worker can block both an in-flight Send and the Close
+		// behind it. Cancel the RPC if the graceful close cannot get through.
+		timer := time.AfterFunc(time.Second, s.cancel)
+		s.sendMu.Lock()
+		_ = s.stream.Send(&pb.ClientFrame{Msg: &pb.ClientFrame_Close{Close: &pb.Close{}}})
+		s.cancel() // no queued sender can write after Close
+		s.sendMu.Unlock()
+		timer.Stop()
 	} else {
+		s.cancel()
 		s.replies.Flush()
 	}
-	s.cancel()
 	s.qwenClose()
 	if s.inst != nil {
 		s.inst.Close()
 	}
-	if s.venc != nil {
-		s.venc.Close()
-	}
-	if s.aenc != nil {
-		s.aenc.Close()
-	}
 	s.peer.Close()
+	if s.stream != nil {
+		s.mgr.releaseWorker(s.ID)
+	}
 }
