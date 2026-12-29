@@ -40,6 +40,8 @@ window.PLMock = (function () {
 
   /* ---------- 初始数据 ---------- */
   var docSeq = 40, kbSeq = 10, sessSeq = 100250;
+  var channelTokenSeq = 0;
+  function nextChannelToken() { return "demo-token-" + (++channelTokenSeq); }
 
   function seedDocs() {
     return {
@@ -437,7 +439,7 @@ window.PLMock = (function () {
         id: (state.chSeq = (state.chSeq || 0) + 1), slug: (body && body.slug) || "demo",
         name: (body && body.name) || "Demo", version: 1, enabled: true,
         access_mode: (body && body.access_mode) || "public",
-        access_token: (body && body.access_mode) === "token" ? "demotoken" : "",
+        access_token: (body && body.access_mode) === "token" ? nextChannelToken() : "",
         domains: (body && body.domains) || [], cidrs: (body && body.cidrs) || [],
         max_concurrent: (body && body.max_concurrent) || 1, active: 0,
         created_at: new Date().toISOString(), updated_at: new Date().toISOString()
@@ -450,7 +452,18 @@ window.PLMock = (function () {
       var ch = (state.channels || []).find(function (x) { return x.id === +m[1]; });
       if (!ch) return err(404, "channel not found");
       if (method === "GET") return ok({ channel: ch, snapshot: { system_prompt: "(demo)", voice: "vivian", rag_enabled: false, greeting: "" } });
-      if (method === "PATCH") { Object.assign(ch, body || {}); return ok({ updated: true }); }
+      if (method === "PATCH") {
+        var patch = Object.assign({}, body);
+        delete patch.access_token;
+        delete patch.share_url;
+        if (patch.access_mode == null) delete patch.access_mode;
+        else if (patch.access_mode === "public") patch.access_token = "";
+        else if (patch.access_mode === "token") {
+          if (ch.access_mode !== "token" || !ch.access_token) patch.access_token = nextChannelToken();
+        } else return err(400, "access_mode must be public or token");
+        Object.assign(ch, patch);
+        return ok({ updated: true });
+      }
       if (method === "DELETE") { state.channels = state.channels.filter(function (x) { return x.id !== ch.id; }); return ok({ deleted: true }); }
     }
     if ((m = path.match(/^\/channels\/(\d+)\/republish$/)) && method === "POST") {
@@ -461,7 +474,7 @@ window.PLMock = (function () {
     if ((m = path.match(/^\/channels\/(\d+)\/rotate-token$/)) && method === "POST") {
       var tc = (state.channels || []).find(function (x) { return x.id === +m[1]; });
       if (!tc) return err(404, "channel not found");
-      tc.access_mode = "token"; tc.access_token = "tok" + ri(1000, 9999);
+      tc.access_mode = "token"; tc.access_token = nextChannelToken();
       return ok({ access_mode: "token", access_token: tc.access_token });
     }
 

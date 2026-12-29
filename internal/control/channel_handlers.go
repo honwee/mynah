@@ -96,8 +96,8 @@ type channelRow struct {
 // not reflect them). Prefers the TLS port (WebRTC mic needs a secure origin).
 func (s *Server) shareURL(r *http.Request, slug, mode, token string) string {
 	host := r.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
+	if _, port, err := net.SplitHostPort(host); err == nil {
+		host = strings.TrimSuffix(host, ":"+port) // retain IPv6 brackets for the console's URL parser
 	}
 	scheme, addr := "http", s.deps.VisitorListen
 	if s.deps.VisitorTLSListen != "" {
@@ -416,11 +416,22 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	// Decide whether to use the candidate against the row being updated.
+	// A concurrent save or rotation may already have issued a valid token.
+	var candidate string
+	if req.AccessMode != nil && *req.AccessMode == "token" {
+		candidate = randToken()
+	}
 	tag, err := s.deps.DB.Pool.Exec(r.Context(), `
 		UPDATE channels SET
 			name                = COALESCE($2, name),
 			enabled             = COALESCE($3, enabled),
 			access_mode         = COALESCE($4, access_mode),
+			access_token        = CASE
+				WHEN $4 = 'public' THEN ''
+				WHEN $4 = 'token' AND (access_mode <> 'token' OR access_token = '') THEN $15
+				ELSE access_token
+			END,
 			domains             = COALESCE($5::jsonb, domains),
 			cidrs               = COALESCE($6::jsonb, cidrs),
 			max_concurrent      = COALESCE($7, max_concurrent),
@@ -436,7 +447,7 @@ func (s *Server) handleChannelUpdate(w http.ResponseWriter, r *http.Request) {
 		id, req.Name, req.Enabled, req.AccessMode,
 		jsonbArg(req.Domains), jsonbArg(req.CIDRs), req.MaxConcurrent,
 		req.Description, jsonbSuggestions(req.SuggestedQuestions),
-		req.BrandName, req.BrandLogo, req.BgImage, req.ThemeColor, req.AvatarPreview)
+		req.BrandName, req.BrandLogo, req.BgImage, req.ThemeColor, req.AvatarPreview, candidate)
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
