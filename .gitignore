@@ -5,8 +5,10 @@ __pycache__/
 # Logs
 *.log
 
-# Local compose env (copy .env.example -> .env)
+# Local Compose env files, including .env.prod
 deploy/compose/.env
+deploy/compose/.env.*
+!deploy/compose/.env*.example
 
 # Local scratch/artifact root (PL_DATA_DIR default): caches, uploads, bakes.
 # The launcher scripts and the worker default here rather than at an absolute
