@@ -3,6 +3,7 @@ package mtbake
 import (
 	"context"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -32,6 +33,8 @@ type Config struct {
 	// BakesDir is the avatar catalog directory — where a finished bake lands.
 	// cored must have it mounted READ-WRITE (it does the final rename).
 	BakesDir string
+	// BakeRoot optionally confines bake output. WorkDir is separate scratch.
+	BakeRoot string
 	// RepoDir / ModelsDir are the upstream MuseTalk checkout and its weights.
 	RepoDir   string
 	ModelsDir string
@@ -59,7 +62,11 @@ func (c Config) Ready() error {
 			return fmt.Errorf("形象烘焙未配置：缺少 %s", f.name)
 		}
 	}
-	return nil
+	root, _, err := c.openCatalog()
+	if root != nil {
+		root.Close()
+	}
+	return err
 }
 
 // Runner drives the bake queue. One job at a time: baking is GPU work that
@@ -150,24 +157,58 @@ const logTailBytes = 8000
 
 // bake drives one job: frames, then the avatar, then publish.
 func (r *Runner) bake(ctx context.Context, job *Job) {
-	work := filepath.Join(r.cfg.WorkDir, fmt.Sprintf("job-%d", job.ID))
+	workName := fmt.Sprintf("job-%d", job.ID)
+	work := filepath.Join(r.cfg.WorkDir, workName)
 	framesDir := filepath.Join(work, "frames")
-	// Stage the output INSIDE the catalog dir so the final publish is a rename
-	// on one filesystem — atomic, and impossible to leave half-copied. The
-	// leading dot keeps it out of the catalog scan.
-	stage := filepath.Join(r.cfg.BakesDir, fmt.Sprintf(".staging-%d", job.ID))
 
-	defer func() {
-		// Frames for a 20s clip are ~1GB; the video is tens of MB. Neither is
-		// worth keeping once the avatar directory exists.
-		_ = os.RemoveAll(work)
-		_ = os.RemoveAll(stage)
-		if job.SourceVideo != "" {
-			_ = os.Remove(job.SourceVideo)
+	root, catalog, err := r.cfg.openCatalog()
+	if err != nil {
+		r.fail(ctx, job.ID, err.Error())
+		return
+	}
+	// Stage inside the catalog for a same-filesystem rename. The dot keeps
+	// it out of scans. Docker needs the host path even with a rooted catalog.
+	stageName := fmt.Sprintf(".staging-%d", job.ID)
+	stage := filepath.Join(catalog, stageName)
+	dest := filepath.Join(catalog, job.Name)
+	var scratch *os.Root
+	framesPath := framesDir
+	if root == nil {
+		defer func() {
+			_ = os.RemoveAll(work)
+			_ = os.RemoveAll(stage)
+			if job.SourceVideo != "" {
+				_ = os.Remove(job.SourceVideo)
+			}
+		}()
+		err = os.MkdirAll(framesDir, 0o755)
+	} else {
+		defer root.Close()
+		var upload string
+		scratch, upload, err = r.cfg.openScratch(job, workName)
+		if err != nil {
+			r.fail(ctx, job.ID, err.Error())
+			return
 		}
-	}()
+		defer scratch.Close()
+		defer scratch.Remove(upload)
+		defer scratch.RemoveAll(workName)
 
-	if err := os.MkdirAll(framesDir, 0o755); err != nil {
+		if err := checkPublication(root, stage, dest); err != nil {
+			r.fail(ctx, job.ID, err.Error())
+			return
+		}
+		defer func() {
+			if err := checkBakePath(root, stage, false); err != nil {
+				log.Printf("mtbake: skipping unsafe stage cleanup: %v", err)
+				return
+			}
+			_ = root.RemoveAll(stage)
+		}()
+		framesPath = filepath.Join(workName, "frames")
+		err = scratch.MkdirAll(framesPath, 0o755)
+	}
+	if err != nil {
 		r.fail(ctx, job.ID, "创建工作目录失败: "+err.Error())
 		return
 	}
@@ -201,8 +242,7 @@ func (r *Runner) bake(ctx context.Context, job *Job) {
 		r.fail(ctx, job.ID, "抽帧失败: "+describe(err, code, tail.String()))
 		return
 	}
-	n, _ := filepath.Glob(filepath.Join(framesDir, "*.png"))
-	if len(n) == 0 {
+	if countFrames(scratch, framesPath) == 0 {
 		r.fail(ctx, job.ID, "抽帧后没有任何画面——视频可能损坏或没有视频轨")
 		return
 	}
@@ -213,7 +253,7 @@ func (r *Runner) bake(ctx context.Context, job *Job) {
 		"--musetalk-repo", r.cfg.RepoDir,
 		"--models-dir", r.cfg.ModelsDir,
 		"--frames", framesDir,
-		"--out", stage,
+		"--out", filepath.Join(r.cfg.BakesDir, stageName),
 		"--bbox-shift", strconv.Itoa(job.BBoxShift),
 		"--extra-margin", strconv.Itoa(job.ExtraMargin)}
 	if !job.Mirror {
@@ -237,6 +277,14 @@ func (r *Runner) bake(ctx context.Context, job *Job) {
 		GPUIndex:   r.cfg.GPU,
 	}
 
+	if root != nil {
+		// The catalog may have changed while ffmpeg was running.
+		if err := checkPublication(root, stage, dest); err != nil {
+			r.fail(ctx, job.ID, err.Error())
+			return
+		}
+		spec.Env = append(spec.Env, bakeRootEnv+"="+r.cfg.BakeRoot)
+	}
 	bctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	last := 0
@@ -273,7 +321,7 @@ func (r *Runner) bake(ctx context.Context, job *Job) {
 	}
 
 	// ── publish ───────────────────────────────────────────────────────────
-	frames, err := publish(stage, filepath.Join(r.cfg.BakesDir, job.Name))
+	frames, err := publish(root, stage, dest)
 	if err != nil {
 		r.fail(ctx, job.ID, "发布形象失败: "+err.Error())
 		return
@@ -290,28 +338,55 @@ func (r *Runner) bake(ctx context.Context, job *Job) {
 	log.Printf("mtbake: job %d baked %q (%d frames)", job.ID, job.Name, frames)
 }
 
+func countFrames(root *os.Root, dir string) int {
+	if root == nil {
+		imgs, _ := filepath.Glob(filepath.Join(dir, "*.png"))
+		return len(imgs)
+	}
+	// A catalog path may contain glob metacharacters. Open the literal
+	// directory through the same root as the operations below.
+	entries, err := fs.ReadDir(root.FS(), filepath.ToSlash(dir))
+	if err != nil {
+		return 0
+	}
+	n := 0
+	for _, entry := range entries {
+		if strings.HasSuffix(entry.Name(), ".png") {
+			n++
+		}
+	}
+	return n
+}
+
 // publish replaces destDir with stage atomically-ish and reports the frame
 // count. Rename cannot overwrite a non-empty directory, so an existing avatar
 // is moved aside first and only deleted once the new one is in place — a failed
 // rename therefore leaves the OLD avatar intact rather than nothing at all.
-func publish(stage, dest string) (int, error) {
-	imgs, err := filepath.Glob(filepath.Join(stage, "full_imgs", "*.png"))
-	if err != nil || len(imgs) == 0 {
+func publish(root *os.Root, stage, dest string) (int, error) {
+	if err := checkPublication(root, stage, dest); err != nil {
+		return 0, err
+	}
+	rename, removeAll, stat := os.Rename, os.RemoveAll, os.Stat
+	if root != nil {
+		rename, removeAll, stat = root.Rename, root.RemoveAll, root.Stat
+	}
+	frames := countFrames(root, filepath.Join(stage, "full_imgs"))
+	if frames == 0 {
 		return 0, fmt.Errorf("烘焙产物为空（%s）", stage)
 	}
 	backup := dest + ".replaced"
-	_ = os.RemoveAll(backup)
-	if _, err := os.Stat(dest); err == nil {
-		if err := os.Rename(dest, backup); err != nil {
+	_ = removeAll(backup)
+	if _, err := stat(dest); err == nil {
+		if err := rename(dest, backup); err != nil {
 			return 0, err
 		}
 	}
-	if err := os.Rename(stage, dest); err != nil {
-		_ = os.Rename(backup, dest) // put the old one back
+	if err := rename(stage, dest); err != nil {
+		_ = rename(backup, dest) // put the old one back
 		return 0, err
 	}
-	_ = os.RemoveAll(backup)
-	return len(imgs), nil
+	_ = removeAll(backup)
+	return frames, nil
 }
 
 // videoBinds mounts what the frame-extraction step touches. One bind for the
@@ -324,6 +399,12 @@ func (r *Runner) videoBinds() []string {
 // bakeBinds mounts what the bake step touches. The catalog dir is read-write
 // because the bake writes its staging directory inside it.
 func (r *Runner) bakeBinds() []string {
+	// Bind the trusted root itself so Docker doesn't follow a symlink in a
+	// nested catalog and hide it from the bake script's containment check.
+	output := r.cfg.BakesDir
+	if r.cfg.BakeRoot != "" {
+		output = filepath.Clean(r.cfg.BakeRoot)
+	}
 	b := []string{
 		r.cfg.WorkersDir + ":/app/workers:ro",
 		r.cfg.RepoDir + ":" + r.cfg.RepoDir + ":ro",
@@ -331,7 +412,7 @@ func (r *Runner) bakeBinds() []string {
 		// explicitly is what makes it resolve inside the container, where the
 		// symlink target does not exist.
 		r.cfg.ModelsDir + ":" + r.cfg.ModelsDir + ":ro",
-		r.cfg.BakesDir + ":" + r.cfg.BakesDir,
+		output + ":" + output,
 		r.cfg.WorkDir + ":" + r.cfg.WorkDir,
 	}
 	if r.cfg.TorchCache != "" {

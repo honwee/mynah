@@ -47,6 +47,27 @@ Hardening notes:
   deployment, choose a private IP that cored can reach and restrict access
   with a firewall. Leaving the variable unset or empty preserves the defaults.
   Mandatory loopback binding and mutual TLS (mTLS) remain open decisions.
+- **Limit MuseTalk to trusted bakes.** Set
+  `MYNAH_MUSETALK_BAKE_ROOT=/absolute/trusted/bakes` on cored, MuseTalk workers
+  and standalone bake jobs. Use an existing, dedicated directory, usually
+  `AVATAR_BAKES_DIR`. The catalog may also sit below it. Every avatar,
+  including the startup avatar, must be a subdirectory. An unset or empty
+  value preserves the existing unrestricted path behavior.
+  - Full Compose mounts the root at the same absolute path, read-only for
+    serving workers and writable for cored and one-shot bake jobs. Use a
+    canonical path distinct from other mount points. When changing the
+    setting, recreate cored and existing workers, including dynamic pool
+    workers. Cored passes the setting to new MuseTalk workers and one-shot
+    bake jobs. Keep uploads and scratch in the separate `AVATAR_BAKE_WORK_DIR`.
+  - Workers check resolved directories and artifacts before loading a bake
+    at startup, on demand or through preload. Output, staging, replacement
+    and cleanup checks reject the root itself and paths that escape it.
+    Use real directories for output entries. The runner also rejects
+    absolute symlinks beneath the root, even if they point back inside.
+  - Restrict write access to trusted publishers. Path checks cannot prevent
+    a concurrent writer from swapping files or make a malicious pickle safe.
+    Only load bakes from trusted sources. The maintainers still need to decide
+    whether to require containment by default and how to migrate legacy assets.
 - **Initial admin password is printed to the process log** on first start and
   the account is flagged must-change (the console forces a password change on
   first login). Treat early logs as sensitive; rotate the password immediately.

@@ -29,11 +29,17 @@ import os
 import pickle
 import shutil
 import sys
+from pathlib import Path
 
 import cv2
 import numpy as np
 import torch
 from tqdm import tqdm
+
+if __package__:
+    from .bake_paths import bake_path, bake_root
+else:
+    from bake_paths import bake_path, bake_root
 
 # Stage boundaries as percentages of the whole bake. Landmarks (FAN, one
 # forward pass per frame) and masks (face parsing + PNG writes) dominate;
@@ -130,9 +136,15 @@ def main():
                     help="MuseTalk models dir; the VAE is read from <dir>/sd-vae")
     args = ap.parse_args()
 
+    root = bake_root()
+    out = bake_path(args.out, root, allow_missing=True)
+    # Resolving an in-tree leaf symlink must not turn rmtree's normal
+    # refusal into deletion of a different, possibly live avatar.
+    if root and Path(args.out).is_symlink():
+        raise ValueError("MuseTalk bake output must not be a symlink")
+
     FaceParsing, get_image_prepare_material, VAE = load_musetalk(args.musetalk_repo)
 
-    out = args.out
     full_dir = os.path.join(out, "full_imgs")
     mask_dir = os.path.join(out, "mask")
     if os.path.exists(out):
