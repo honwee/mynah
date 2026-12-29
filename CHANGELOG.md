@@ -33,6 +33,7 @@
 - Added coverage for authentication, configuration precedence, client construction, channel snapshots and session cleanup (#29).
 - Added tests for streaming TTS, voice cloning, reranking and document parsing (#34).
 - Added tests for the turn detection client, avatar training and motion extraction (#37).
+- Added coverage for the ASR and avatar-engine gRPC clients, PostgreSQL connection failures and migration retries.
 
 ### Dependencies
 
