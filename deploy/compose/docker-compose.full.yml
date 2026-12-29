@@ -135,6 +135,8 @@ services:
       - ../../web:/app/web:ro
       - ../../assets:/app/assets:ro
       - ../../tls:/app/tls:ro
+      # cored passes absolute source video paths to avatartrain unchanged.
+      - avatar-uploads:/app/uploads
       - ${IDLE_ASSET_DIR:?set IDLE_ASSET_DIR}:${IDLE_ASSET_DIR:?}:ro
       # cored STATS these to discover finished bakes, and RENAMES into them to
       # publish one (the last step of an avatar bake), so this mount is
@@ -167,6 +169,10 @@ services:
       - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - MYNAH_MUSETALK_BAKE_ROOT=${MYNAH_MUSETALK_BAKE_ROOT:-}
       - QWEN_RT_KEY=${QWEN_RT_KEY:?set QWEN_RT_KEY in .env.prod}
+      - PL_TRAIN_UPLOAD_DIR=/app/uploads/training
+      - PL_MOTION_UPLOAD_DIR=/app/uploads/motion
+      - PL_AVATAR_TRAIN_HTTP=http://127.0.0.1:${IDLEBAKE_PORT:-9405}
+      - PL_MOTION_EXTRACT_HTTP=http://127.0.0.1:${IDLEBAKE_PORT:-9405}
       # 待机烘焙链的三个接头（internal/avatarbake）。默认值指向 /data/personalive，
       # 那是 8 卡时代的老盘，早已不存在 —— 不显式给就等于这条链哑着。
       #   · HTTP：烘焙 worker 的地址（host 网络，就是上面那个服务）
@@ -361,6 +367,7 @@ services:
     volumes:
       - ../../workers:/app/workers     # bake_idle_asset.sh / bake_idle.py / halfbody.py
       - ../../gen:/app/gen:ro
+      - avatar-uploads:/app/uploads:ro
       # 引擎素材公共根，只读、宿主路径原样。LivePortrait / SoulX-FlashHead /
       # LiveTalking 的 render_neutral.py / 内置肖像（cored 把宿主绝对路径原样传给
       # 本服务）全在这一个根下面 —— 和 cored 用同一条口径，见上面 cored 的注释。
@@ -508,5 +515,6 @@ services:
 
 volumes:
   avatar-cache:
+  avatar-uploads:
   tts-cache:
   redis-data:

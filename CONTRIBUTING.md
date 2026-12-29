@@ -4,14 +4,17 @@ Thanks for your interest! This page gets you from clone to a working dev loop.
 
 ## Dev environment
 
-The compose stack is the reference dev environment (NVIDIA GPU + Docker with
-CDI required for the avatar engine):
+For the default [dev Compose stack](deploy/compose/README.md), use Linux,
+OpenSSL 1.1.1+, Docker Compose v2 and an NVIDIA GPU with CDI. Set
+`FLASHHEAD_GPU` and a writable absolute `FLASHHEAD_DIR` in `.env`.
 
 ```bash
 cd deploy/compose
-cp .env.example .env && $EDITOR .env     # GPU index, ports, voice
-bash setup-flashhead.sh                  # engine code + weights
-docker compose up -d --build
+test -f .env || cp .env.example .env
+"${EDITOR:-vi}" .env
+bash init-dev-tls.sh
+bash setup-flashhead.sh --compose
+docker compose up -d --build cored flashhead
 ```
 
 No GPU? You can still build and test the Go core (`go build ./... && go test
@@ -21,6 +24,28 @@ No GPU? You can still build and test the Go core (`go build ./... && go test
 Go 1.26+; Python workers target 3.10+. Regenerate gRPC stubs with `buf
 generate` (config in `buf.gen.yaml`) — generated code lives in `gen/` and is
 committed.
+
+## Local verification
+
+From the repository root, run `bash scripts/test-all.sh`. It runs
+`go test -race -count=1 ./...` with the installed Go toolchain and cached
+modules, then the browser JavaScript, deployment shell and Python suites
+and static checks for both Compose files. It installs nothing and starts
+no containers.
+
+Each suite reports `PASS`, `FAIL` or `SKIP`. Missing optional tools skip
+only the affected suites. These include Node with `node --test`, Python 3,
+NumPy for avatar sessions, PyYAML for Compose, OpenSSL, `sha256sum`, GNU
+`stat` and `flock`. The runner finishes the remaining suites before exiting
+nonzero for a failure or a missing Go toolchain.
+
+To include the PostgreSQL tests, set `MYNAH_TEST_DATABASE_URL` to a dedicated
+test database where the test role can create schemas. The runner skips these
+tests when the variable is unset. An unusable value fails the run. Go output
+is suppressed when a test DSN is supplied to keep credentials out of logs.
+
+Run `python3 deploy/compose/test-config.py --self-test` to exercise the
+checker with invalid fixtures. Static checks do not start or smoke-test Compose.
 
 ## Before you open a PR
 
