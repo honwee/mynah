@@ -55,6 +55,9 @@ type VideoEncoder struct {
 // streams continuously, including its own idle frames). codec is "vp8" or
 // "h264" and must match both the track and the worker's encoder.
 func NewVideoEncoder(track sampleWriter, fps int, logTag string, gate *Gate, idle *IdleLoop, codec string) (*VideoEncoder, error) {
+	if fps <= 0 || time.Second/time.Duration(fps) == 0 {
+		return nil, errors.New("invalid video frame rate")
+	}
 	e := &VideoEncoder{
 		fps: fps, track: track, gate: gate, tag: logTag, idle: idle, codec: codec,
 		samples: make(chan []byte, 300), stop: make(chan struct{}),

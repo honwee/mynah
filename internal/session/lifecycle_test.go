@@ -1,0 +1,257 @@
+package session
+
+import (
+	"context"
+	"errors"
+	"io"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/pion/webrtc/v4"
+	"google.golang.org/grpc"
+
+	pb "mynah/gen/go/proto/avatarengine/v1"
+	"mynah/internal/engineclient"
+	"mynah/internal/rtc"
+)
+
+// Each connection needs its own context, even if the previous stream's
+// receiver is still returning from cancellation when the visitor reconnects.
+type lifecycleEngine struct {
+	pb.AvatarEngineClient
+	next *lifecycleStream
+}
+
+func (e *lifecycleEngine) Session(ctx context.Context, _ ...grpc.CallOption) (pb.AvatarEngine_SessionClient, error) {
+	s := e.next
+	e.next = &lifecycleStream{}
+	s.ctx = ctx
+	return s, nil
+}
+
+type lifecycleStream struct {
+	pb.AvatarEngine_SessionClient
+	ctx      context.Context
+	frames   chan *pb.ServerFrame
+	startErr error
+	onClose  func()
+	closes   atomic.Int32
+}
+
+func (s *lifecycleStream) Send(f *pb.ClientFrame) error {
+	if f.GetStart() != nil {
+		return s.startErr
+	}
+	if f.GetClose() != nil {
+		s.closes.Add(1)
+		if s.onClose != nil {
+			s.onClose()
+		}
+	}
+	return nil
+}
+
+func (s *lifecycleStream) Recv() (*pb.ServerFrame, error) {
+	select {
+	case <-s.ctx.Done():
+		return nil, s.ctx.Err()
+	case f, ok := <-s.frames:
+		if !ok {
+			return nil, io.EOF
+		}
+		return f, nil
+	}
+}
+
+// An unbuffered handoff confirms the previous frame was processed.
+func (s *lifecycleStream) deliver(t *testing.T, f *pb.ServerFrame) {
+	t.Helper()
+	select {
+	case s.frames <- f:
+	case <-s.ctx.Done():
+		t.Fatal("stream canceled before frame delivery")
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out delivering frame")
+	}
+}
+
+func newLifecycleManager(t *testing.T) (*Manager, *lifecycleStream) {
+	t.Helper()
+	// Use a real, lazy gRPC connection so the pool can close a drained
+	// worker. All Session calls go to the scripted engine.
+	client, err := engineclient.Dial("passthrough:///worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := &lifecycleStream{frames: make(chan *pb.ServerFrame)}
+	client.AE = &lifecycleEngine{next: stream}
+	m := NewManager([]*Worker{NewWorker("worker", "", client)}, nil, nil)
+	t.Cleanup(func() {
+		for _, s := range m.ListSessions() {
+			m.KickSession(s.ID)
+		}
+		_ = client.Close()
+	})
+	return m, stream
+}
+
+func lifecycleOffer(t *testing.T) string {
+	t.Helper()
+	if err := loopbackICE(); err != nil {
+		t.Fatal(err)
+	}
+	peer, err := rtc.New(nil, "vp8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	offer, err := peer.PC.CreateOffer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return offer.SDP
+}
+
+func checkLifecycleReconnect(t *testing.T, m *Manager, offer string) {
+	t.Helper()
+	if got := m.ListSessions(); len(got) != 0 {
+		t.Fatalf("sessions after teardown: %+v", got)
+	}
+	if got := m.ListWorkers(); len(got) != 1 || got[0].Session != "" {
+		t.Fatalf("expected one free worker, got %+v", got)
+	}
+	_, id, err := m.CreateFromOfferChannel(offer, m.NextSessionID(), &ClientBundle{}, nil)
+	if err != nil {
+		t.Fatalf("reconnect: %v", err)
+	}
+	if m.ListWorkers()[0].Session != id || !m.KickSession(id) {
+		t.Fatal("reconnected session did not own the worker")
+	}
+}
+
+func TestWorkerSessionTeardown(t *testing.T) {
+	offer := lifecycleOffer(t)
+	for _, cause := range []string{"immediate EOF", "EOF after ready", "zero FPS", "stalled Close", "concurrent kick, disconnect and EOF"} {
+		t.Run(cause, func(t *testing.T) {
+			m, stream := newLifecycleManager(t)
+			if cause == "immediate EOF" {
+				close(stream.frames)
+			}
+			var releases atomic.Int32
+			released := make(chan struct{})
+			sid := m.NextSessionID()
+			stream.onClose = func() {
+				// A second removal while the first is still sending Close
+				// must neither release the worker nor block on the manager.
+				m.remove(sid)
+				if got := m.ListWorkers()[0].Session; got != sid {
+					t.Errorf("worker owner during Close = %q, want %q", got, sid)
+				}
+				if cause == "stalled Close" {
+					<-stream.ctx.Done() // only RPC cancellation can unblock Send
+				}
+			}
+			_, id, err := m.CreateFromOfferChannel(offer, sid, &ClientBundle{}, func() {
+				if releases.Add(1) == 1 {
+					close(released)
+				}
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			s := m.Get(id)
+			if cause != "immediate EOF" && s == nil {
+				t.Fatal("session missing before teardown")
+			}
+			switch cause {
+			case "EOF after ready":
+				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Ready{Ready: &pb.Ready{Fps: 25}}})
+				close(stream.frames)
+			case "zero FPS":
+				// Leave the stream open. Encoder initialization failure alone
+				// must return the slot.
+				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Ready{Ready: &pb.Ready{}}})
+			case "stalled Close":
+				go m.KickSession(id)
+			case "concurrent kick, disconnect and EOF":
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() { <-start; m.KickSession(id) })
+				wg.Go(func() { <-start; s.peer.Close() })
+				wg.Go(func() { <-start; close(stream.frames) })
+				close(start)
+				wg.Wait()
+			}
+			select {
+			case <-released:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("quota still held: sessions=%+v workers=%+v", m.ListSessions(), m.ListWorkers())
+			}
+			if stream.ctx.Err() == nil || (s != nil && s.peer.PC.ConnectionState() != webrtc.PeerConnectionStateClosed) {
+				t.Fatal("stream or peer still open after release")
+			}
+			checkLifecycleReconnect(t, m, offer)
+			if m.KickSession(id) || releases.Load() != 1 || stream.closes.Load() != 1 {
+				t.Fatalf("quota releases=%d, worker closes=%d", releases.Load(), stream.closes.Load())
+			}
+		})
+	}
+}
+
+func TestWorkerSessionCreateRollback(t *testing.T) {
+	offer := lifecycleOffer(t)
+	for _, tc := range []struct {
+		name, sdp string
+		startErr  error
+	}{
+		{"invalid SDP", "invalid", nil},
+		{"failed SessionSpec", offer, io.ErrClosedPipe},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, stream := newLifecycleManager(t)
+			stream.startErr = tc.startErr
+			// Between SessionSpec and Answer, let the worker start both
+			// pacers before the invalid offer forces negotiation rollback.
+			m.SetMouthParams(func() string {
+				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Ready{Ready: &pb.Ready{Fps: 25}}})
+				stream.deliver(t, &pb.ServerFrame{Msg: &pb.ServerFrame_Stats{Stats: &pb.Stats{}}})
+				return ""
+			})
+			var releases atomic.Int32
+			_, _, err := m.CreateFromOfferChannel(tc.sdp, m.NextSessionID(), &ClientBundle{}, func() { releases.Add(1) })
+			m.SetMouthParams(nil)
+			if err == nil || (tc.startErr != nil && !errors.Is(err, tc.startErr)) {
+				t.Fatalf("unexpected create result: %v", err)
+			}
+			if stream.ctx.Err() == nil || stream.closes.Load() != 1 {
+				t.Fatalf("incomplete worker cleanup: context=%v closes=%d", stream.ctx.Err(), stream.closes.Load())
+			}
+			checkLifecycleReconnect(t, m, offer)
+			// Signaling owns rollback when CreateFromOfferChannel fails.
+			if releases.Load() != 0 {
+				t.Fatalf("failed create invoked the quota callback %d times", releases.Load())
+			}
+		})
+	}
+}
+
+func TestKickSessionReapsDrainingWorker(t *testing.T) {
+	m, stream := newLifecycleManager(t)
+	var releases atomic.Int32
+	_, id, err := m.CreateFromOfferChannel(lifecycleOffer(t), m.NextSessionID(), &ClientBundle{}, func() { releases.Add(1) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.evictOrDrain("worker", errTest{})
+	if got := m.ListWorkers(); len(got) != 1 || got[0].Session != id {
+		t.Fatalf("lost worker before kick: %+v", got)
+	}
+	if !m.KickSession(id) || len(m.ListSessions()) != 0 || len(m.ListWorkers()) != 0 {
+		t.Fatalf("failed to reap worker: sessions=%+v workers=%+v", m.ListSessions(), m.ListWorkers())
+	}
+	if stream.ctx.Err() == nil || releases.Load() != 1 {
+		t.Fatalf("stream context=%v, quota releases=%d", stream.ctx.Err(), releases.Load())
+	}
+}
