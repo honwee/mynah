@@ -92,12 +92,13 @@ func (r testRow) Scan(dest ...any) error {
 	return nil
 }
 
-func serveJSON(t *testing.T, h http.HandlerFunc, req *http.Request, status int) map[string]any {
+func serveJSON(t *testing.T, h http.HandlerFunc, req *http.Request, status int, wantMsg ...string) map[string]any {
 	t.Helper()
 	w := httptest.NewRecorder()
 	h(w, req)
 	var resp struct {
 		Code *int
+		Msg  string
 		Data map[string]any
 	}
 	code := status
@@ -106,6 +107,9 @@ func serveJSON(t *testing.T, h http.HandlerFunc, req *http.Request, status int) 
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil || w.Code != status || resp.Code == nil || *resp.Code != code {
 		t.Fatalf("got HTTP %d %s, want HTTP %d with code %d", w.Code, w.Body, status, code)
+	}
+	if len(wantMsg) > 0 && resp.Msg != wantMsg[0] {
+		t.Errorf("got message %q, want %q", resp.Msg, wantMsg[0])
 	}
 	for key, v := range resp.Data {
 		s, _ := v.(string)
@@ -122,28 +126,42 @@ func idRequest(method, id string) *http.Request {
 	return req
 }
 
+type uploadPart struct {
+	name, value, filename string
+}
+
 func uploadRequest(t *testing.T, name, consent, filename, video, motionRef string) *http.Request {
+	t.Helper()
+	var parts []uploadPart
+	if filename != "" {
+		parts = append(parts, uploadPart{"video", video, filename})
+	}
+	parts = append(parts, uploadPart{"name", name, ""})
+	if consent != "" {
+		parts = append(parts, uploadPart{"consent", consent, ""})
+	}
+	if motionRef != "" {
+		parts = append(parts, uploadPart{"motion_ref", motionRef, ""})
+	}
+	return multipartRequest(t, parts...)
+}
+
+func multipartRequest(t *testing.T, parts ...uploadPart) *http.Request {
 	t.Helper()
 	var b bytes.Buffer
 	m := multipart.NewWriter(&b)
-	field := func(key, value string) {
-		if err := m.WriteField(key, value); err != nil {
-			t.Fatal(err)
+	for _, p := range parts {
+		if p.filename == "" {
+			if err := m.WriteField(p.name, p.value); err != nil {
+				t.Fatal(err)
+			}
+			continue
 		}
-	}
-	field("name", name)
-	if consent != "" {
-		field("consent", consent)
-	}
-	if motionRef != "" {
-		field("motion_ref", motionRef)
-	}
-	if filename != "" {
-		part, err := m.CreateFormFile("video", filename)
+		part, err := m.CreateFormFile(p.name, p.filename)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.WriteString(part, video); err != nil {
+		if _, err := io.WriteString(part, p.value); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -162,6 +180,15 @@ func checkEmptyUploadDir(t *testing.T, dir string) {
 	}
 }
 
+func checkRejectedUpload(t *testing.T, db *testDB, e *Extension) {
+	t.Helper()
+	db.checkCalls(0)
+	checkEmptyUploadDir(t, e.uploadDir)
+	if len(e.proc.wake) != 0 {
+		t.Error("processor notified after rejection")
+	}
+}
+
 func TestCreateValidation(t *testing.T) {
 	for _, tc := range []struct {
 		label, name, consent, filename, video string
@@ -176,11 +203,42 @@ func TestCreateValidation(t *testing.T) {
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			db := newTestDB(t)
-			e := &Extension{uploadDir: t.TempDir()}
+			e := &Extension{uploadDir: t.TempDir(), proc: newProcessor(db, nil, "")}
 			req := uploadRequest(t, tc.name, tc.consent, tc.filename, tc.video, "")
 			serveJSON(t, e.create(db), req, http.StatusBadRequest)
-			db.checkCalls(0)
-			checkEmptyUploadDir(t, e.uploadDir)
+			checkRejectedUpload(t, db, e)
+		})
+	}
+}
+
+func TestCreateVideoParts(t *testing.T) {
+	const duplicate = `duplicate "video" field`
+	const tooLarge = "video exceeds 200MB"
+	name := uploadPart{"name", "demo", ""}
+	consent := uploadPart{"consent", "yes", ""}
+	first := uploadPart{"video", "abc", "a.mp4"}
+	second := uploadPart{"video", "def", "b.mp4"}
+	empty := uploadPart{"video", "", "empty.mp4"}
+	large := uploadPart{"video", "12345", "large.mp4"}
+	for _, tc := range []struct {
+		label  string
+		parts  []uploadPart
+		status int
+		msg    string
+	}{
+		{"two videos", []uploadPart{name, consent, first, second}, http.StatusBadRequest, duplicate},
+		{"empty first", []uploadPart{name, consent, empty, second}, http.StatusBadRequest, duplicate},
+		{"empty second", []uploadPart{name, consent, first, empty}, http.StatusBadRequest, duplicate},
+		{"metadata between videos", []uploadPart{first, name, consent, second}, http.StatusBadRequest, duplicate},
+		{"one byte over", []uploadPart{large, name, consent}, http.StatusRequestEntityTooLarge, tooLarge},
+		{"oversized before duplicate", []uploadPart{large, name, consent, second}, http.StatusRequestEntityTooLarge, tooLarge},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			db := newTestDB(t)
+			e := &Extension{uploadDir: t.TempDir(), proc: newProcessor(db, nil, "")}
+			req := multipartRequest(t, tc.parts...)
+			serveJSON(t, e.createWithLimit(db, 4), req, tc.status, tc.msg)
+			checkRejectedUpload(t, db, e)
 		})
 	}
 }
@@ -188,7 +246,11 @@ func TestCreateValidation(t *testing.T) {
 func TestCreateInsertFailure(t *testing.T) {
 	db := newTestDB(t, testRow{err: errors.New("insert failed")})
 	e := &Extension{uploadDir: t.TempDir()}
-	req := uploadRequest(t, "demo", "yes", "clip.mp4", "video", "")
+	req := multipartRequest(t,
+		uploadPart{"name", "demo", ""},
+		uploadPart{"consent", "yes", ""},
+		uploadPart{"video", "video", "clip.mp4"},
+	)
 	serveJSON(t, e.create(db), req, http.StatusInternalServerError)
 	db.checkCalls(0)
 	db.queries[0].check(t, "INSERT INTO training_jobs", "demo", "yes", "builtin:d9")
@@ -211,7 +273,8 @@ func TestCreate(t *testing.T) {
 				false, tc.wantRef, time.Time{}, time.Time{}))
 			e := &Extension{uploadDir: dir, proc: newProcessor(db, nil, "")}
 			req := uploadRequest(t, " "+tc.name+" ", " yes ", "clip.MOV", video, tc.motionRef)
-			data := serveJSON(t, e.create(db), req, http.StatusOK)
+			// The browser sends the video before name and consent. Accept it at the exact limit.
+			data := serveJSON(t, e.createWithLimit(db, int64(len(video))), req, http.StatusOK)
 			db.checkCalls(1)
 			db.queries[0].check(t, "'queued'", tc.name, "yes", tc.wantRef)
 			db.execs[0].check(t, "source_path=$2", id, source)
