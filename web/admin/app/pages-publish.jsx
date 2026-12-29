@@ -15,12 +15,12 @@ function visitorBase(sys) {
   return proto + "//" + location.hostname + (port ? ":" + port : "");
 }
 function shareLink(base, ch) {
-  // Prefer the server-computed share_url (knows the real visitor TLS port);
-  // fall back to deriving from system config only if absent.
-  if (ch.share_url) return ch.share_url;
-  let url = base + "/channel/" + ch.slug;
-  if (ch.access_mode === "token" && ch.access_token) url += "?k=" + ch.access_token;
-  return url;
+  // Keep the server's visitor port. Rotation updates access_token without
+  // refreshing share_url, so always derive the key from the current row.
+  const url = new URL(ch.share_url || base + "/channel/" + ch.slug);
+  if (ch.access_mode === "token" && ch.access_token) url.searchParams.set("k", ch.access_token);
+  else url.searchParams.delete("k");
+  return url.href;
 }
 function linesToList(s) {
   return String(s || "").split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
