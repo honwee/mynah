@@ -12,6 +12,7 @@
   ],
   "scripts": {
     "build": "node build.mjs",
+    "test": "node --test connect.test.mjs",
     "watch": "node build.mjs --watch"
   },
   "devDependencies": {

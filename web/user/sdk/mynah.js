@@ -177,6 +177,7 @@ var MynahSDK = (() => {
       this.cfg = null;
       this.sessionId = null;
       this.micOn = false;
+      this._controller = null;
       this._pc = null;
       this._dc = null;
       this._mount = null;
@@ -257,95 +258,131 @@ var MynahSDK = (() => {
     }
     // ---- 连接 ----------------------------------------------------------------
     async connect() {
-      if (this._pc) return;
+      if (this._controller) return;
+      this._controller = new AbortController();
+      const { signal } = this._controller;
+      let offerError;
+      try {
+        const pc = await this._createPeer(signal);
+        if (signal.aborted) return;
+        const offer = await pc.createOffer();
+        if (signal.aborted) return;
+        await pc.setLocalDescription(offer);
+        await waitIce(pc, signal);
+        if (signal.aborted) return;
+        const url = this.slug ? `${this.endpoint}/channel/offer` : `${this.endpoint}/offer`;
+        const body = { sdp: pc.localDescription.sdp, type: "offer" };
+        if (this.slug) {
+          body.slug = this.slug;
+          body.token = this.token;
+        }
+        const res = await fetch(url, {
+          signal,
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body)
+        });
+        if (signal.aborted) return;
+        if (!res.ok) {
+          const [title, message] = OFFER_ERRORS[res.status] || ["无法建立连接", "请稍后重试。"];
+          offerError = { kind: "offer", status: res.status, title, message };
+          throw Object.assign(new Error(message), { status: res.status, title });
+        }
+        const ans = await res.json();
+        if (signal.aborted) return;
+        this.sessionId = ans.sessionid;
+        await pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
+        if (!signal.aborted) return this;
+      } catch (e) {
+        if (!signal.aborted) {
+          this._disconnect(offerError || { kind: "connect", message: e?.message || "无法建立连接", cause: e });
+        }
+        throw e;
+      }
+    }
+    async _createPeer(signal) {
       if (this.slug) {
         try {
-          const r = await fetch(`${this.endpoint}/channel/${encodeURIComponent(this.slug)}/config`);
-          if (r.ok) this.cfg = await r.json();
+          const r = await fetch(`${this.endpoint}/channel/${encodeURIComponent(this.slug)}/config`, { signal });
+          if (r.ok && !signal.aborted) {
+            const cfg = await r.json();
+            if (!signal.aborted) this.cfg = cfg;
+          }
         } catch (e) {
         }
+        if (signal.aborted) return;
       }
       const pc = new RTCPeerConnection({ iceServers: [] });
       this._pc = pc;
       const dc = pc.createDataChannel("chat", { ordered: true });
       this._dc = dc;
-      dc.onopen = () => this._declare();
-      dc.onmessage = (ev) => this._onMessage(ev.data);
+      dc.onopen = () => {
+        if (!signal.aborted) this._declare();
+      };
+      dc.onmessage = (ev) => {
+        if (!signal.aborted) this._onMessage(ev.data);
+      };
       pc.addTransceiver("video", { direction: "recvonly" });
-      let mic = false;
+      let ms;
       if (this.wantMic && navigator.mediaDevices?.getUserMedia) {
         try {
-          const ms = await navigator.mediaDevices.getUserMedia({
+          ms = await navigator.mediaDevices.getUserMedia({
             audio: { echoCancellation: true, noiseSuppression: true }
           });
-          this._micStream = ms;
-          ms.getTracks().forEach((t) => pc.addTrack(t, ms));
-          mic = true;
         } catch (e) {
+          if (signal.aborted) return;
           this._emit("error", { kind: "mic", message: "麦克风不可用，已降级为文字输入", cause: e });
         }
+        if (signal.aborted) return stopTracks(ms);
       }
-      if (!mic) pc.addTransceiver("audio", { direction: "recvonly" });
-      this.micOn = mic;
+      if (ms) {
+        this._micStream = ms;
+        ms.getTracks().forEach((t) => pc.addTrack(t, ms));
+      } else {
+        pc.addTransceiver("audio", { direction: "recvonly" });
+      }
+      this.micOn = !!ms;
       pc.ontrack = (ev) => {
+        if (signal.aborted) return;
         const stream = ev.streams && ev.streams[0];
         if (!stream || !this._video) return;
         if (this._video.srcObject !== stream) this._video.srcObject = stream;
         this._startKeyer();
       };
       pc.onconnectionstatechange = () => {
+        if (signal.aborted) return;
         const st = pc.connectionState;
         if (st === "connected") this._emit("connected", { mic: this.micOn, sessionId: this.sessionId });
         else if (st === "failed" || st === "closed" || st === "disconnected") this.disconnect();
       };
-      await pc.setLocalDescription(await pc.createOffer());
-      await waitIce(pc);
-      const url = this.slug ? `${this.endpoint}/channel/offer` : `${this.endpoint}/offer`;
-      const body = { sdp: pc.localDescription.sdp, type: "offer" };
-      if (this.slug) {
-        body.slug = this.slug;
-        body.token = this.token;
-      }
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body)
-      });
-      if (!res.ok) {
-        const [title, message] = OFFER_ERRORS[res.status] || ["无法建立连接", "请稍后重试。"];
-        const err = new Error(message);
-        err.status = res.status;
-        err.title = title;
-        this._emit("error", { kind: "offer", status: res.status, title, message });
-        this.disconnect();
-        throw err;
-      }
-      const ans = await res.json();
-      this.sessionId = ans.sessionid;
-      await pc.setRemoteDescription({ type: "answer", sdp: ans.sdp });
-      return this;
+      return pc;
     }
     disconnect() {
-      if (this._keyer) {
-        this._keyer.stop();
-        this._keyer = null;
-      }
-      if (this._micStream) {
-        this._micStream.getTracks().forEach((t) => t.stop());
-        this._micStream = null;
-      }
-      try {
-        this._pc?.close();
-      } catch (e) {
-      }
-      const was = !!this._pc;
+      this._disconnect();
+      return this;
+    }
+    _disconnect(error) {
+      if (!this._controller) return;
+      const pc = this._pc;
+      this._controller.abort();
+      this._controller = null;
       this._pc = null;
       this._dc = null;
       this.sessionId = null;
       this.micOn = false;
+      stopTracks(this._micStream);
+      this._micStream = null;
+      try {
+        pc?.close();
+      } catch (e) {
+      }
+      if (this._keyer) {
+        this._keyer.stop();
+        this._keyer = null;
+      }
       if (this._video) this._video.srcObject = null;
-      if (was) this._emit("disconnected", {});
-      return this;
+      if (error) this._emit("error", error);
+      if (pc) this._emit("disconnected", {});
     }
     _startKeyer() {
       if (!this.wantChroma || this._keyer || !this._canvas) return;
@@ -450,15 +487,27 @@ var MynahSDK = (() => {
       if (this._dcOpen()) this._dc.send(JSON.stringify(msg));
     }
   };
-  function waitIce(pc) {
-    if (pc.iceGatheringState === "complete") return Promise.resolve();
+  function stopTracks(stream) {
+    stream?.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch (e) {
+      }
+    });
+  }
+  function waitIce(pc, signal) {
+    if (signal.aborted || pc.iceGatheringState === "complete") return Promise.resolve();
     return new Promise((resolve) => {
-      const done = setTimeout(resolve, 2e3);
+      function finish() {
+        clearTimeout(timeout);
+        signal.removeEventListener("abort", finish);
+        pc.onicegatheringstatechange = null;
+        resolve();
+      }
+      const timeout = setTimeout(finish, 2e3);
+      signal.addEventListener("abort", finish);
       pc.onicegatheringstatechange = () => {
-        if (pc.iceGatheringState === "complete") {
-          clearTimeout(done);
-          resolve();
-        }
+        if (pc.iceGatheringState === "complete") finish();
       };
     });
   }
