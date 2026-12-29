@@ -60,12 +60,23 @@ def _device(dev=None):
 
 
 def _read_imgs(paths):
-    return [cv2.imread(p) for p in paths]  # BGR uint8
+    images = []
+    for path in paths:
+        image = cv2.imread(path)  # BGR uint8
+        if image is None:
+            raise ValueError(f"cannot decode avatar image {path!r}")
+        images.append(image)
+    return images
 
 
 def _sorted_imgs(d):
     gl = glob.glob(os.path.join(d, "*.[jpJP][pnPN]*[gG]"))
     return sorted(gl, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
+
+
+def _frame_size(frame):
+    h, w = frame.shape[:2]
+    return h - (h % 2), w - (w % 2)
 
 
 def load_avatar_data(avatar_dir):
@@ -83,6 +94,11 @@ def load_avatar_data(avatar_dir):
         with open(info_path) as f:
             log.info("avatar info: %s", json.dumps(json.load(f), ensure_ascii=False))
     n = min(len(frames), len(coords), len(masks), len(mask_coords), len(latents))
+    if n == 0:
+        raise ValueError("empty MuseTalk avatar cycle")
+    size = _frame_size(frames[0])
+    if min(size) == 0 or any(_frame_size(frame) != size for frame in frames[:n]):
+        raise ValueError("invalid or inconsistent MuseTalk frame sizes")
     log.info("musetalk avatar loaded: %d frames %s, %d latents %s",
              len(frames), frames[0].shape, len(latents), tuple(latents[0].shape))
     return frames[:n], coords[:n], latents[:n], masks[:n], mask_coords[:n]
@@ -166,8 +182,7 @@ class MuseTalkEngine:
         self.max_avatars = max(len(self.avatars), int(max_avatars))
         self.default_avatar = next(iter(self.avatars))
         self._activate(self.default_avatar)
-        h, w = self.frame_list[0].shape[:2]
-        self.H, self.W = h - (h % 2), w - (w % 2)
+        self.H, self.W = _frame_size(self.frame_list[0])
         log.info("musetalk avatars preloaded: %s (default=%s)",
                  list(self.avatars), self.default_avatar)
 
@@ -203,11 +218,11 @@ class MuseTalkEngine:
         log.info("musetalk warmup done (batch=%d)", self.batch_size)
 
     def load_avatar(self, avatar_dir, **_):
-        (self.frame_list, self.coord_list, lat, self.mask_list,
-         self.mask_coord_list) = load_avatar_data(avatar_dir)
-        self.latent_list = [t.to(self.device, dtype=self.unet.model.dtype) for t in lat]
-        h, w = self.frame_list[0].shape[:2]
-        self.H, self.W = h - (h % 2), w - (w % 2)
+        frames, coords, lat, masks, mask_coords = load_avatar_data(avatar_dir)
+        latents = [t.to(self.device, dtype=self.unet.model.dtype) for t in lat]
+        self.frame_list, self.coord_list, self.latent_list = frames, coords, latents
+        self.mask_list, self.mask_coord_list = masks, mask_coords
+        self.H, self.W = _frame_size(frames[0])
 
     def _load_on_demand(self, path):
         """Load a bake cored asked for that was not preloaded.
@@ -219,24 +234,16 @@ class MuseTalkEngine:
         that keeps the common cases instant; this is the fallback that keeps
         the system correct when the cache misses.
 
-        Returns the cache key, or None when the path is unusable."""
+        Raises before changing the cache if the bake is unusable."""
         if not os.path.isdir(path):
-            return None
-        try:
-            frames, coords, lat, masks, mask_coords = load_avatar_data(path)
-        except Exception as e:  # noqa: BLE001
-            log.warning("on-demand avatar load failed for %s: %s", path, e)
-            return None
-
-        h, w = frames[0].shape[:2]
-        want = (self.H, self.W)
-        got = (h - (h % 2), w - (w % 2))
-        if want != got:
-            # cored built its encoders from the size reported at Ready; a
-            # different one here would desynchronize the video pipeline.
-            log.warning("on-demand avatar %s is %s but this worker serves %s — refusing",
-                        path, got, want)
-            return None
+            raise ValueError(f"unknown avatar or missing bake directory: {path!r}")
+        frames, coords, lat, masks, mask_coords = load_avatar_data(path)
+        # cored builds its encoders from the size reported at Ready.
+        got = _frame_size(frames[0])
+        if got != (self.H, self.W):
+            raise ValueError(f"avatar {path!r} has frame size {got}, expected {(self.H, self.W)}")
+        # Finish the GPU transfer before evicting any good cache entries.
+        latents = [t.to(self.device, dtype=self.unet.model.dtype) for t in lat]
 
         # Bound memory: each avatar costs ~1.4GB of host RAM (frames + masks).
         # Evict the least recently used non-preloaded entry when over budget.
@@ -256,7 +263,7 @@ class MuseTalkEngine:
         self.avatars[path] = {
             "frames": frames, "coords": coords, "masks": masks,
             "mask_coords": mask_coords,
-            "latents": [t.to(self.device, dtype=self.unet.model.dtype) for t in lat],
+            "latents": latents,
         }
         log.info("on-demand avatar loaded: %s", path)
         return path
@@ -297,36 +304,31 @@ class MuseTalkEngine:
         # Per-session avatar switch. Safe to rebind here because a worker serves
         # exactly one session at a time, so no render thread is running yet.
         want = (avatar or "").strip()
-        if want and want != getattr(self, "active_avatar", None):
-            key = want if want in self.avatars else None
-            if key is None and os.path.isdir(want):
-                # cored sent a bake path this worker has not preloaded.
-                t0 = time.time()
-                key = self._load_on_demand(want)
-                if key:
-                    log.info("avatar %s loaded on demand in %.1fs (preload it via "
-                             "--avatar-dir to make this instant)", want, time.time() - t0)
-            if key:
-                self._activate(key)
-                if key in self._lru:
-                    self._lru.remove(key)
-                self._lru.append(key)
-                log.info("musetalk avatar -> %s", key)
-            else:
-                log.warning("unknown avatar %r; keeping %s (available: %s)",
-                            want, self.active_avatar, list(self.avatars))
+        if want:
+            # A failed explicit request must abort before any render thread can
+            # run with the previous session's avatar.
+            t0 = time.time()
+            if not self.preload_avatar(want):
+                log.info("avatar %s loaded on demand in %.1fs (preload it via "
+                         "--avatar-dir to make this instant)", want, time.time() - t0)
+            self._activate(want)
+            log.info("musetalk avatar -> %s", want)
         self._quit.clear()
         self._gen = 0
         self._index = 0
         self._chunk_idx = 0
         for q in (self._in_q, self._feat_q, self._paste_q, self._out_q):
             self._drain(q)
-        self._feat_thread = threading.Thread(target=self._feat_loop, name="musetalk-feat", daemon=True)
-        self._gpu_thread = threading.Thread(target=self._gpu_loop, name="musetalk-gpu", daemon=True)
-        self._paste_thread = threading.Thread(target=self._paste_loop, name="musetalk-paste", daemon=True)
-        self._feat_thread.start()
-        self._gpu_thread.start()
-        self._paste_thread.start()
+        try:
+            for stage, target in (("feat", self._feat_loop), ("gpu", self._gpu_loop),
+                                  ("paste", self._paste_loop)):
+                thread = threading.Thread(target=target, name=f"musetalk-{stage}", daemon=True)
+                thread.start()
+                # close_session can only join threads that actually started.
+                setattr(self, f"_{stage}_thread", thread)
+        except Exception:
+            self.close_session()
+            raise
         log.info("musetalk session start: %s", session_id)
 
     def push_audio(self, chunk):

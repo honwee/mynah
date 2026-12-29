@@ -25,15 +25,37 @@ func TestResolveAnyHandlesBothShapes(t *testing.T) {
 	}
 }
 
-// An unknown id must resolve to "" — the worker reads that as "keep what you
-// have", which is the safe outcome. Returning a wrong path would make the
-// worker silently render someone else.
-func TestResolveAnyUnknownIsEmpty(t *testing.T) {
-	withBakes(t, nil)
-	for _, id := range []string{"bake:does-not-exist", "totally-unknown", ""} {
-		if got := ResolveAny(id, "/assets"); got != "" {
-			t.Errorf("ResolveAny(%q) = %q, want empty", id, got)
+// A catalog miss can still be resolved by a trained-avatar lookup. If no
+// resolver supplies a path, session start must reject the selection.
+func TestUnresolvedExplicitAvatar(t *testing.T) {
+	withBakes(t, []Baked{{ID: "bake:incomplete", Name: "incomplete", Engine: "musetalk"}})
+	for _, id := range []string{"bake:missing", "bake:incomplete", "unknown", "trained:42"} {
+		source := ResolveAny(id, "/assets")
+		if source != "" {
+			t.Errorf("ResolveAny(%q) = %q, want empty", id, source)
 		}
+		if err := ValidateResolution(id, source); err == nil {
+			t.Errorf("accepted unresolved avatar %q", id)
+		}
+	}
+}
+
+func TestValidateResolution(t *testing.T) {
+	for _, tc := range []struct{ id, source string }{
+		{"", ""},
+		{"  ", ""},
+		{" default ", ""},
+		{"default", "/assets/mynah-default.jpg"},
+		{"f", "/assets/mynah-f.jpg"},
+		{"bake:known", "/bakes/known"},
+		{"trained:42", "/trained/42.jpg"},
+	} {
+		if err := ValidateResolution(tc.id, tc.source); err != nil {
+			t.Errorf("ValidateResolution(%q, %q): %v", tc.id, tc.source, err)
+		}
+	}
+	if err := ValidateResolution("f", "  "); err == nil {
+		t.Error("accepted a blank portrait path for an explicit avatar")
 	}
 }
 

@@ -513,8 +513,7 @@ func (m *Manager) SetVideoCodec(c string) { m.videoCodec = c }
 // returns config.avatar.current (read at each session start, so a non-hot
 // avatar PUT applies to the NEXT session), and assetsDir is the avatar-assets
 // base dir as the avatar worker sees it. Built-in ids resolve to a cond_image
-// portrait path the worker loads; "default"/unknown/"trained:*" leave the
-// worker on its boot --avatar (see avatarcatalog.Resolve).
+// portrait path. An explicit selection must resolve before worker dispatch.
 func (m *Manager) SetAvatarSource(current func() string, assetsDir string) {
 	m.avatarCurrent = current
 	m.avatarAssetsDir = assetsDir
@@ -659,9 +658,8 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 	}
 
 	// Resolve the effective avatar FIRST: it decides which engine can serve this
-	// session, so it has to be known before a worker is picked. avatarID is
-	// forwarded for logging/future use; the worker switches on cond_image (empty
-	// = keep its boot --avatar; missing path = worker logs + keeps it).
+	// session. Only check for a miss after the trained-avatar resolver has
+	// had a chance to supply a path.
 	avatarID := m.currentAvatarID()
 	// A channel's frozen avatar WINS over the live global selection — that is
 	// the whole point of binding: switching the console's global avatar must
@@ -670,6 +668,10 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 		avatarID = m.EffectiveAvatarID(bundle.Avatar)
 	}
 	condImage := m.ResolveAvatar(avatarID)
+	if err := avatarcatalog.ValidateResolution(avatarID, condImage); err != nil {
+		cancel()
+		return "", "", err
+	}
 
 	// Engine binding: a channel bound to one engine must not be served by
 	// another, since each engine drives its own material.
@@ -677,10 +679,7 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 	// The bundle's engine is the channel's frozen intent. Fall back to the
 	// avatar's own engine so the unbundled paths are covered too — the visitor
 	// default and the admin playground both come through here with bundle == nil
-	// and inherit the live global avatar. Without this fallback a mixed pool
-	// serves them from whichever engine happened to be free, and MuseTalk handed
-	// a portrait file (or FlashHead handed a bake directory) does not fail: it
-	// keeps the face it booted with, so the visitor meets the wrong person.
+	// and inherit the live global avatar.
 	wantEngine := ""
 	if bundle != nil {
 		wantEngine = bundle.Engine
@@ -697,6 +696,11 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 				ErrNoFreeWorker, wantEngine)
 		}
 		return "", "", ErrNoFreeWorker
+	}
+	// The bundled default portrait switches FlashHead back after a preset.
+	// Other engines have their own default and cannot load that JPEG.
+	if avatarID == "default" && worker.Engine != "flashhead" {
+		condImage = ""
 	}
 	stream, err := worker.Client.AE.Session(ctx)
 	if err != nil {
@@ -1171,7 +1175,8 @@ func (s *Session) recvLoop() {
 			log.Printf("[session %s] stats: rtf=%.2f frames=%d",
 				s.ID, x.Stats.Rtf, x.Stats.Frames)
 		case *pb.ServerFrame_Error:
-			log.Printf("[session %s] engine error: %s", s.ID, x.Error.Message)
+			log.Printf("[session %s] engine error: %s", s.ID, x.Error.GetMessage())
+			return // Run onClose immediately, even if the worker never sends EOF.
 		}
 	}
 }

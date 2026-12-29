@@ -27,10 +27,12 @@ switching) factored out behind the engine/frame_transform seams — so behaviour
 is byte-identical for the parts that remain. See proto/avatarengine/v1.
 """
 import glob
+import inspect
 import logging
 import os
 import threading
 import time
+from concurrent.futures import Future, TimeoutError
 from fractions import Fraction
 
 import numpy as np
@@ -43,6 +45,34 @@ from avatarengine.v1 import avatarengine_pb2 as pb
 from avatarengine.v1 import avatarengine_pb2_grpc as pbg
 
 log = logging.getLogger("avatar-worker")
+
+
+def read_session_spec(requests):
+    """Bound the wait for Start without timing out an in-progress avatar load.
+
+    Only this first read can outlive the timeout. Engine startup stays on the
+    RPC thread under the session lock, so a late Start cannot change the face
+    of the next session.
+    """
+    first = Future()
+
+    def read():
+        try:
+            first.set_result(next(requests, None))
+        except Exception as exc:
+            first.set_exception(exc)
+
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        frame = first.result(timeout=30)
+    except TimeoutError:
+        raise ValueError("no SessionSpec received") from None
+    if frame is None or frame.WhichOneof("msg") != "start":
+        raise ValueError("no SessionSpec received")
+    spec = frame.start
+    if spec.avatar_id.strip() not in ("", "default") and not spec.cond_image.strip():
+        raise ValueError(f"unresolved avatar {spec.avatar_id!r}")
+    return spec
 
 
 class VP8StreamEncoder:
@@ -207,6 +237,24 @@ class AvatarSessionServicer(pbg.AvatarEngineServicer):
         self.frame_transform = frame_transform or (lambda rgb: rgb)
         self.health_detail = health_detail
         self._lock = threading.Lock()
+        # Single-avatar engines (wav2lipLS) have no avatar parameter. Detect
+        # this before calling: a TypeError inside a loader must never retry
+        # the session without its requested avatar.
+        params = inspect.signature(engine.start_session).parameters
+        self._accepts_avatar = "avatar" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+    def _start_session(self, spec):
+        kwargs = {}
+        if self._accepts_avatar:
+            avatar = spec.cond_image.strip()
+            if (spec.avatar_id.strip() == "default"
+                    and (not avatar or os.path.basename(avatar) == "mynah-default.jpg")):
+                # Older cored versions send the bundled FlashHead JPEG even
+                # to a baked engine. Restore its pinned boot avatar instead.
+                avatar = getattr(self.engine, "default_avatar", "")
+            kwargs["avatar"] = avatar
+        self.engine.start_session(spec.session_id or "s", av_chunks=True, **kwargs)
 
     def Preload(self, request, context):
         """Make an avatar resident before any session asks for it.
@@ -246,37 +294,19 @@ class AvatarSessionServicer(pbg.AvatarEngineServicer):
             yield pb.ServerFrame(error=pb.EngineError(message="engine busy"))
             return
         engine = self.engine
-        started = threading.Event()
+        requests = iter(request_iterator)
         closing = threading.Event()
 
         spk_lock = threading.Lock()
         spk = {"buf": np.zeros(0, dtype=np.float32), "arrived": 0.0, "last_rx": 0.0}
         force_kf = {"v": False}
         intr = {"epoch": 0, "t": 0.0}
-        idle_local = {"v": False}
-        vcodec = {"v": "vp8"}
 
         def consume():
             try:
-                for cf in request_iterator:
+                for cf in requests:
                     which = cf.WhichOneof("msg")
-                    if which == "start":
-                        idle_local["v"] = bool(cf.start.idle_local)
-                        if cf.start.video_codec:
-                            vcodec["v"] = cf.start.video_codec
-                        # cond_image carries the requested avatar id. Engines
-                        # that preload several avatars switch on it; engines
-                        # with a single baked avatar ignore the kwarg.
-                        try:
-                            engine.start_session(cf.start.session_id or "s",
-                                                 av_chunks=True,
-                                                 avatar=cf.start.cond_image or "")
-                        except TypeError:
-                            engine.start_session(cf.start.session_id or "s", av_chunks=True)
-                        started.set()
-                        log.info("session started: %s (av_chunks, idle_local=%s, codec=%s)",
-                                 cf.start.session_id, idle_local["v"], vcodec["v"])
-                    elif which == "audio":
+                    if which == "audio":
                         pcm = np.frombuffer(cf.audio.pcm_f32le_16k, dtype=np.float32)
                         now = time.monotonic()
                         with spk_lock:
@@ -310,18 +340,25 @@ class AvatarSessionServicer(pbg.AvatarEngineServicer):
             finally:
                 closing.set()
 
-        ct = threading.Thread(target=consume, daemon=True)
-        ct.start()
         venc = aenc = None
         try:
-            if not started.wait(timeout=30):
-                yield pb.ServerFrame(error=pb.EngineError(message="no SessionSpec received"))
+            try:
+                spec = read_session_spec(requests)
+                self._start_session(spec)
+            except (Exception, SystemExit) as exc:
+                log.exception("avatar session start failed")
+                yield pb.ServerFrame(error=pb.EngineError(message=f"avatar session start failed: {exc}"))
                 return
 
+            ilocal = spec.idle_local
+            vcodec = spec.video_codec or "vp8"
+            log.info("session started: %s (av_chunks, idle_local=%s, codec=%s)",
+                     spec.session_id, ilocal, vcodec)
+            threading.Thread(target=consume, daemon=True).start()
             yield pb.ServerFrame(ready=pb.Ready(width=self.W, height=self.H,
                                                 fps=self.FPS, sample_rate=self.SR))
 
-            if vcodec["v"] == "h264":
+            if vcodec == "h264":
                 venc = H264StreamEncoder(self.W, self.H, self.FPS, codec=self.h264_codec)
             else:
                 venc = VP8StreamEncoder(self.W, self.H, self.FPS)
@@ -341,7 +378,6 @@ class AvatarSessionServicer(pbg.AvatarEngineServicer):
             last_push = 0.0
             seen_epoch = 0
             prev_idle = True
-            ilocal = idle_local["v"]
             end_sent = True   # idle_local: SpeechEnd already delivered for the turn
 
             def emit_audio(pcm):
@@ -357,7 +393,7 @@ class AvatarSessionServicer(pbg.AvatarEngineServicer):
                 for enc in venc.encode(rgb, force_kf=kf):
                     yield pb.ServerFrame(video=pb.VideoFrame(
                         idx=vframes, gen=int(gen), width=self.W, height=self.H,
-                        pix_fmt=vcodec["v"], data=enc))
+                        pix_fmt=vcodec, data=enc))
                     vframes += 1
 
             def feed():
@@ -476,5 +512,7 @@ class AvatarSessionServicer(pbg.AvatarEngineServicer):
                 venc.close()
             if aenc is not None:
                 aenc.close()
-            engine.close_session()
-            self._lock.release()
+            try:
+                engine.close_session()
+            finally:
+                self._lock.release()
