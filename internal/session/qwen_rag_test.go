@@ -3,8 +3,10 @@ package session
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"mynah/core"
@@ -12,24 +14,40 @@ import (
 
 // fakeRetriever returns canned chunks (or an error) for one query.
 type fakeRetriever struct {
-	chunks  []core.Chunk
-	err     error
-	gotQ    string
-	gotTopK int
-	delay   time.Duration
+	chunks        []core.Chunk
+	err           error
+	gotQ          string
+	gotTopK       int
+	waitForCancel bool
 }
 
 func (f *fakeRetriever) Retrieve(ctx context.Context, query string, topK int, _ float32) ([]core.Chunk, error) {
 	f.gotQ, f.gotTopK = query, topK
-	if f.delay > 0 {
-		select {
-		case <-time.After(f.delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
+	if f.waitForCancel {
+		<-ctx.Done()
+		return nil, ctx.Err()
 	}
 	return f.chunks, f.err
 }
+
+// delayedRetriever deliberately returns successful hits even after cancellation.
+type delayedRetriever struct {
+	delay  time.Duration
+	chunks []core.Chunk
+}
+
+func (r delayedRetriever) Retrieve(context.Context, string, int, float32) ([]core.Chunk, error) {
+	time.Sleep(r.delay)
+	return r.chunks, nil
+}
+
+// Model a parent whose deadline has arrived but cancellation hasn't run yet.
+type deadlineOnlyContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c deadlineOnlyContext) Deadline() (time.Time, bool) { return c.deadline, true }
 
 func ragOpts() RAGOptions {
 	return RAGOptions{Enabled: true, TopK: 2, Threshold: 0, Timeout: 2 * time.Second}
@@ -37,10 +55,15 @@ func ragOpts() RAGOptions {
 
 type fakeReranker struct {
 	chunks []core.Chunk
+	err    error
+	delay  time.Duration
+	called bool
 }
 
 func (f *fakeReranker) Rerank(context.Context, string, []core.Chunk) ([]core.Chunk, error) {
-	return f.chunks, nil
+	f.called = true
+	time.Sleep(f.delay)
+	return f.chunks, f.err
 }
 
 func TestRetrieveForTurnTopK(t *testing.T) {
@@ -114,24 +137,88 @@ func TestRAGDegradesToNoContext(t *testing.T) {
 	cases := []struct {
 		name string
 		r    *fakeRetriever
-		opts RAGOptions
 	}{
-		{"retriever error", &fakeRetriever{err: errors.New("embedder down")}, ragOpts()},
-		{"no hits", &fakeRetriever{chunks: nil}, ragOpts()},
-		{"timeout", &fakeRetriever{
-			chunks: []core.Chunk{{Content: "too late"}},
-			delay:  50 * time.Millisecond,
-		}, RAGOptions{Enabled: true, TopK: 2, Timeout: 5 * time.Millisecond}},
+		{"retriever error", &fakeRetriever{err: errors.New("embedder down")}},
+		{"no hits", &fakeRetriever{}},
+		{"timeout", &fakeRetriever{waitForCancel: true}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			chunks := m.retrieveForTurn(context.Background(), "test", "q", tc.r, nil, tc.opts)
-			if len(chunks) != 0 {
-				t.Fatalf("got %d chunks, want 0", len(chunks))
-			}
-			if msgs := renderRAG(chunks); len(msgs) != 0 {
-				t.Fatalf("renderRAG(nil) returned %d messages, want 0 (seedQwenRAG would seed junk)", len(msgs))
-			}
+			synctest.Test(t, func(t *testing.T) {
+				chunks := m.retrieveForTurn(context.Background(), "test", "q", tc.r, nil, ragOpts())
+				if len(chunks) != 0 {
+					t.Fatalf("got %d chunks, want 0", len(chunks))
+				}
+				if msgs := renderRAG(chunks); len(msgs) != 0 {
+					t.Fatalf("renderRAG returned %d messages, want 0", len(msgs))
+				}
+			})
+		})
+	}
+}
+
+func TestRetrieveForTurnExpiredRetrieval(t *testing.T) {
+	m := &Manager{}
+	opts := ragOpts()
+	hits := []core.Chunk{{Content: "first"}, {Content: "second"}}
+	check := func(t *testing.T, ctx context.Context, delay time.Duration) {
+		t.Helper()
+		r := delayedRetriever{delay: delay, chunks: hits}
+		rr := &fakeReranker{chunks: hits}
+		got := m.retrieveForTurn(ctx, "test", "q", r, rr, opts)
+		if rr.called {
+			t.Error("reranked expired hits")
+		}
+		if len(got) != 0 {
+			t.Errorf("got %d expired chunks, want 0", len(got))
+		}
+	}
+	t.Run("late success", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			check(t, context.Background(), opts.Timeout+time.Second)
+		})
+	})
+	t.Run("parent canceled", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		check(t, ctx, 0)
+	})
+	t.Run("deadline before cancellation", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx := deadlineOnlyContext{context.Background(), time.Now().Add(time.Second)}
+			check(t, ctx, time.Second)
+		})
+	})
+}
+
+func TestRetrieveForTurnRerankBudget(t *testing.T) {
+	m := &Manager{}
+	opts := ragOpts()
+	hits := []core.Chunk{{Content: "first"}, {Content: "second"}, {Content: "third"}}
+	ranked := []core.Chunk{hits[2], hits[0]}
+	failure := errors.New("reranker unavailable")
+	// Retrieval consumes half the budget, leaving only half for reranking.
+	half := opts.Timeout / 2
+	for _, tc := range []struct {
+		name  string
+		delay time.Duration
+		err   error
+		want  []core.Chunk
+	}{
+		{"success", 0, nil, ranked},
+		{"vector fallback", 0, failure, hits[:opts.TopK]},
+		{"late success", half, nil, nil},
+		{"late failure", half, failure, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r := delayedRetriever{delay: half, chunks: hits}
+				rr := &fakeReranker{chunks: ranked, err: tc.err, delay: tc.delay}
+				got := m.retrieveForTurn(context.Background(), "test", "q", r, rr, opts)
+				if !rr.called || !slices.Equal(got, tc.want) {
+					t.Fatalf("reranker called=%t, got %v, want %v", rr.called, got, tc.want)
+				}
+			})
 		})
 	}
 }

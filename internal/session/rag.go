@@ -64,6 +64,18 @@ func rerankCandidates(topK, explicit int) int {
 	return n
 }
 
+// ragBudgetErr also checks the deadline directly because the cancellation
+// callback can run after a dependency has already returned late results.
+func ragBudgetErr(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return context.DeadlineExceeded
+	}
+	return nil
+}
+
 // retrieveForTurn runs the retrieval(+rerank) pipeline for one query and
 // returns the final topK chunks (nil on miss/degrade — RAG must never block
 // a reply). tag labels log lines ("turn <id>" / "playground"). The retriever,
@@ -85,6 +97,9 @@ func (m *Manager) retrieveForTurn(ctx context.Context, tag, query string, r core
 		fetchK = rerankCandidates(topK, opts.Candidates)
 	}
 	chunks, err := r.Retrieve(rctx, query, fetchK, opts.Threshold)
+	if err == nil {
+		err = ragBudgetErr(rctx)
+	}
 	if err != nil {
 		log.Printf("[%s] rag degraded (%dms): %v", tag, time.Since(start).Milliseconds(), err)
 		return nil
@@ -92,6 +107,10 @@ func (m *Manager) retrieveForTurn(ctx context.Context, tag, query string, r core
 	if reranker != nil && len(chunks) > 1 {
 		rstart := time.Now()
 		reranked, err := reranker.Rerank(rctx, query, chunks)
+		if budgetErr := ragBudgetErr(rctx); budgetErr != nil {
+			log.Printf("[%s] rag degraded during rerank (%dms): %v", tag, time.Since(start).Milliseconds(), budgetErr)
+			return nil
+		}
 		if err != nil {
 			// Degrade to vector order; the candidates are already usable.
 			log.Printf("[%s] rerank degraded (%dms): %v", tag, time.Since(rstart).Milliseconds(), err)
