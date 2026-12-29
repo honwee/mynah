@@ -19,7 +19,7 @@ One GPU, or none.
 
 Stream a talking avatar over WebRTC — voice in, lip-synced video out — with
 swappable avatar / TTS / ASR / LLM engines, avatar training from a video,
-voice cloning, and a one-command setup wizard.
+voice cloning, and an optional setup wizard.
 
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 [![Avatar engine](https://img.shields.io/badge/avatar-FlashHead%20(Apache--2.0)-green)](LICENSING.md)
@@ -27,11 +27,11 @@ voice cloning, and a one-command setup wizard.
 
 </div>
 
-> **Hardware, up front:** the default FlashHead avatar engine needs an
+> **2D video** with the default FlashHead avatar engine needs an
 > **NVIDIA GPU (4090-class)**; the lighter wav2lipLS profile runs on more
 > modest GPUs. **One avatar worker serves one live session at a time** — see
 > [Capacity & scaling](#capacity--scaling) before planning a deployment.
-> No GPU at all? Every component can be a remote endpoint.
+> You can use a remote worker or render a VRM avatar in the browser.
 
 ---
 
@@ -86,47 +86,56 @@ be **commercially usable** out of the box.
 
 ## Quickstart
 
-**What you need.** One NVIDIA GPU for the avatar engine (6 GB for the
-wav2lipLS profile, 12 GB for MuseTalk or FlashHead, 24 GB to run both side by
-side), an LLM endpoint (local ollama/vLLM or any OpenAI-compatible API), and a
-TTS. The stack starts with **EdgeTTS** (free Edge voices, CPU only, needs
-internet) so the first conversation does not wait on a TTS model; switch to
-Qwen3-TTS (voice cloning) or a cloud voice from the console without a restart.
+Choose a mode from the repository root. See the [full quickstart](docs/guide/quickstart.md) for setup and verification.
 
-**No GPU on this machine?** Every component is a network endpoint: run the
-avatar worker on a GPU box and cored on anything. See the docs:
-https://honwee.github.io/mynah/ (中文: /zh/)
+| Mode | Avatar worker | PostgreSQL | Browser result |
+|---|---|---|---|
+| 2D visitor (`web/user`) | Required, local or remote | Optional for direct sessions | Lip-synced WebRTC video and audio |
+| Browser-only VRM preview (`web/vrm-demo`) | None | None | Local mouth animation, no server session |
+| Live VRM (`web/vrm-demo`) | None | Required, with pgvector | A published `audio_only` channel plays WebRTC audio |
+
+**2D visitor.** On Linux with Git, Docker Compose v2, OpenSSL 1.1.1+ and an NVIDIA GPU with CDI, configure a writable absolute `FLASHHEAD_DIR` and the correct `FLASHHEAD_GPU` (often `0`) in `.env`. Keep the other required paths populated.
+
+```bash
+cd deploy/compose
+test -f .env || cp .env.example .env
+"${EDITOR:-vi}" .env
+bash init-dev-tls.sh
+bash setup-flashhead.sh --compose
+docker compose up -d --build cored flashhead
+docker compose logs -f cored
+```
+
+For a remote worker, set `AVATAR_ADDR`, skip the GPU and FlashHead steps and run `docker compose up -d --build cored`. After `cored listening`, open [dev HTTPS](https://localhost:8455/) (self-signed), disable **语音对话**, click **开始连接**, select **Echo 复读** and send text. EdgeTTS needs internet. Chat needs an LLM, and voice input also needs a separate ASR worker. Dev Compose includes neither a database nor an admin console.
+
+The optional `python3 deploy/setup/helper.py` wizard handles LLM, TTS and avatar setup. It does not install ASR or prepare TLS. See the [Compose guide](deploy/compose/README.md) for model paths, wav2lipLS and production deployment.
+
+**Browser-only VRM preview.** With Python 3 and a WebGL 2 browser that can reach jsDelivr, serve the lab locally.
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web/vrm-demo
+```
+
+Open [the preview](http://127.0.0.1:8000/) and click **Play demo**. Pip's mouth moves with the pulses. No cored or server GPU is needed.
+
+**Live VRM.** Use Go 1.26, a TTS endpoint and a dedicated database DSN in `DATABASE_URL`. An unused dynamic pool range allows startup with zero avatar workers.
+
+```bash
+go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_URL}" \
+  --worker-pool 127.0.0.1:9414-9419 --web web/vrm-demo \
+  --tts http://127.0.0.1:8091 --voice en-US-AriaNeural --stun= --ice-tcp 127.0.0.1:8444
+```
+
+[Publish an `audio_only` channel](web/vrm-demo/README.md#live-replies) with slug `avatar-lab` via the admin API. Open [the live lab](http://127.0.0.1:8020/?slug=avatar-lab), click **Connect**, then **Speak**. The browser animates the mouth from the incoming speech and sends no microphone or video.
 
 **One-click cloud image (single-node trial).** On AutoDL, start a 24 GB
 instance from the [Mynah community image](https://www.codewithgpu.com/i/honwee/mynah/Mynah), run
 `~/mynah/mynahctl start`, open an SSH tunnel — see
 [Cloud images](https://honwee.github.io/mynah/guide/cloud-images).
 
-### Quickstart (original)
-
-The fastest path is the **setup wizard** — it provisions LLM / TTS / ASR / avatar
-for you (download + start, mirror-aware), then launches the stack:
-
-```bash
-python3 deploy/setup/helper.py        # → http://127.0.0.1:9500
-```
-
-Open it in a browser, click **一键安装 / Install** on each component (or point it
-at an existing endpoint), then **启动 / Launch**.
-
-Prefer Docker Compose by hand? See **[deploy/compose/README.md](deploy/compose/README.md)**:
-
-```bash
-cd deploy/compose
-cp .env.example .env && $EDITOR .env       # set GPU index, ports, voice
-bash setup-flashhead.sh                    # fetch FlashHead engine + weights
-docker compose up -d --build               # start cored + flashhead
-# open https://<host>:8455/   (mic needs a secure origin / TLS)
-```
-
 ## Requirements & expectations
 
-**Minimum, by what you want to run** (all figures measured on an RTX 4090
+**2D video requirements** (all figures measured on an RTX 4090
 host, steady state per worker; the console recomputes capacity from your GPU):
 
 | profile | avatar engine | VRAM | fits on |

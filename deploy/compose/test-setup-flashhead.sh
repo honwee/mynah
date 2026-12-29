@@ -6,7 +6,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/deploy/compose"
-cp "$here/setup-flashhead.sh" "$tmp/deploy/compose/"
+cp "$here/setup-flashhead.sh" "$here/model-env.sh" "$tmp/deploy/compose/"
 cd "$tmp"
 env_file=deploy/compose/.env
 default="$PWD/.data/SoulX-FlashHead"
@@ -23,7 +23,7 @@ check_target() {
   local expected="$1"
   : > clone-path
   : > mount-path
-  FLASHHEAD_DIR="${2:-}" bash deploy/compose/setup-flashhead.sh >/dev/null
+  FLASHHEAD_DIR="${2:-}" bash deploy/compose/setup-flashhead.sh "${@:3}" >/dev/null
   if [[ $(<clone-path) != "$expected" || $(<mount-path) != "$expected:/fh" ]]; then
     printf 'expected %q, got clone %q and mount %q\n' "$expected" "$(<clone-path)" "$(<mount-path)" >&2
     exit 1
@@ -52,4 +52,22 @@ check_target last
 check_target 'override #3' 'override #3'
 printf 'FLASHHEAD_DIR=first\nFLASHHEAD_DIR=' > "$env_file"
 check_target "$default"
+
+# --compose requires an absolute bind source. No fallback download on bad config.
+for value in '' relative // /./ /missing/.. /models:/other; do
+  printf 'FLASHHEAD_DIR=/ignored\r\nFLASHHEAD_DIR=%s' "$value" > "$env_file"
+  : > clone-path
+  if FLASHHEAD_DIR= bash deploy/compose/setup-flashhead.sh --compose >log 2>&1; then
+    echo "expected failure for FLASHHEAD_DIR=$value" >&2
+    exit 1
+  fi
+  grep -q FLASHHEAD_DIR log
+  [[ ! -s clone-path ]]
+done
+printf 'FLASHHEAD_DIR=/first\r\n FLASHHEAD_DIR = "%s/my models #1" # note\r\n' "$PWD" > "$env_file"
+check_target "$PWD/my models #1" '' --compose
+check_target "$PWD/override #3" "$PWD/override #3" --compose
+printf 'FLASHHEAD_DIR=%s/$(touch executed)\nPATH=/ignored\ntouch executed\n' "$PWD" > "$env_file"
+check_target "$PWD/"'$(touch executed)' '' --compose
+[[ ! -e executed ]]
 echo 'FlashHead directory tests passed'
