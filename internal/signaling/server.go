@@ -16,6 +16,7 @@ import (
 
 	"mynah/internal/channel"
 	"mynah/internal/config"
+	"mynah/internal/rtc"
 	"mynah/internal/session"
 )
 
@@ -260,7 +261,12 @@ func (s *Server) handleChannelConfig(w http.ResponseWriter, r *http.Request) {
 	if s.chroma != nil {
 		chroma = s.chroma()
 	}
+	actions := []string{}
+	if !ch.Snapshot.AudioOnly {
+		actions = s.mgr.ActionIDs(s.mgr.EffectiveAvatarID(ch.Snapshot.Avatar))
+	}
 	writeJSON(w, map[string]any{
+		"audio_only":          ch.Snapshot.AudioOnly,
 		"name":                ch.Name,
 		"description":         ch.Description,
 		"suggested_questions": suggestions,
@@ -271,7 +277,7 @@ func (s *Server) handleChannelConfig(w http.ResponseWriter, r *http.Request) {
 		"theme_color":         ch.ThemeColor,
 		"avatar_preview":      ch.AvatarPreview,
 		"access_mode":         ch.AccessMode,
-		"actions":             s.mgr.ActionIDs(s.mgr.EffectiveAvatarID(ch.Snapshot.Avatar)),
+		"actions":             actions,
 		"chroma":              chroma,
 	})
 }
@@ -351,6 +357,10 @@ func (s *Server) handleChannelOffer(w http.ResponseWriter, r *http.Request) {
 	answer, gotID, err := s.mgr.CreateFromOfferChannel(req.SDP, sid, bundle, release)
 	if err != nil {
 		s.channels.Release(ch.ID, sid) // session never created -> hook won't fire
+		if errors.Is(err, rtc.ErrAudioOffer) {
+			http.Error(w, rtc.ErrAudioOffer.Error(), http.StatusBadRequest)
+			return
+		}
 		if errors.Is(err, session.ErrNoFreeWorker) {
 			http.Error(w, "all avatars busy", http.StatusServiceUnavailable)
 			return

@@ -29,6 +29,8 @@ const audio = new AudioInput((status, error) => {
   byId("state").textContent = status;
   byId("state").classList.toggle("active", active);
   byId("stop").disabled = !active;
+  byId("connect").disabled = status === "Connecting…" || status === "Channel audio";
+  byId("speak").disabled = byId("interrupt").disabled = status !== "Channel audio";
   byId("source").textContent = active ? "Input level" : "No input";
   byId("audio-error").textContent = error ?? "";
   if (active) resetDelay();
@@ -48,6 +50,20 @@ byId("mic").onclick = () => audio.start("Microphone");
 byId("stop").onclick = () => audio.stop();
 picker("audio-file", "audio", file => audio.start("Audio file", file));
 window.addEventListener("pagehide", () => audio.stop());
+
+const params = new URLSearchParams(location.search);
+const slug = params.get("slug");
+if (slug && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)) {
+  document.querySelector(".local").textContent = "Channel · " + slug;
+  byId("channel").hidden = false;
+  byId("connect").onclick = () => audio.start("Channel audio", { slug, token: params.get("k") || "" });
+  byId("interrupt").onclick = () => audio.current?.controls?.interrupt();
+  byId("channel").onsubmit = event => {
+    event.preventDefault();
+    const text = byId("text").value.trim();
+    if (text) audio.current?.controls?.speak(text);
+  };
+}
 
 let stage;
 async function load(file) {

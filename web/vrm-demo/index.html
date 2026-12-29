@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="strict-origin">
   <title>Avatar lab · Mynah</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="./style.css">
@@ -60,6 +61,12 @@
         <span id="level">−∞ dBFS</span>
         <canvas id="wave" width="640" height="86" aria-label="Audio waveform"></canvas>
       </div>
+      <form id="channel" hidden>
+        <button id="connect" type="button">Connect</button>
+        <button id="interrupt" type="button" disabled>Interrupt</button>
+        <input id="text" aria-label="Text to speak" placeholder="Text to speak" required>
+        <button id="speak" disabled>Speak</button>
+      </form>
       <div class="controls">
         <button id="demo">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 4v16l14-8Z"/></svg>

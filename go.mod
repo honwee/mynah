@@ -7,6 +7,7 @@ require (
 	github.com/gorilla/websocket v1.5.3
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/pion/interceptor v0.1.53
+	github.com/pion/opus v0.2.0
 	github.com/pion/rtcp v1.2.21
 	github.com/pion/webrtc/v4 v4.2.30
 	golang.org/x/crypto v0.62.0

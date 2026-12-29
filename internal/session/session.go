@@ -2,17 +2,15 @@
 // media forwarders (mediaenc) and the TTS client into one live WebRTC session —
 // replacing LiveTalking's Python RTCManager + HumanPlayer + omnitts in-session
 // TTS. It also owns echo-mode turn orchestration (text -> TTS -> AudioChunk into
-// the engine). Both media are encoded by the worker; cored just paces them.
+// the engine). Audio-only channels encode reply PCM directly in cored.
 package session
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -46,6 +44,7 @@ type ClientBundle struct {
 	Reranker  core.Reranker
 	RAGOpts   RAGOptions
 	Greeting  string // spoken once on connect; "" = no greeting
+	AudioOnly bool   // trusted channel snapshot, never set by a visitor offer
 	// Brain freezes the channel's brain selection at publish time. nil =
 	// snapshot predates the brain group; the session inherits the live
 	// console selection instead.
@@ -94,6 +93,8 @@ type Session struct {
 	venc *mediaenc.VideoEncoder
 	aenc *mediaenc.AudioEncoder
 
+	replies *mediaenc.ReplyPacer // audio-only channel: no engine or video
+
 	inst *instinct.Engine // nil = instinct layer off for this session
 
 	idle       *mediaenc.IdleLoop // non-nil = idle-local mode
@@ -129,7 +130,6 @@ type Session struct {
 
 	// per-turn latency instrumentation (wall-clock milestones)
 	turnStart   atomic.Int64
-	turnTTSSeen atomic.Bool
 	turnSpkSeen atomic.Bool
 
 	// bundle is an optional per-session frozen client set (channel-published
@@ -151,7 +151,7 @@ type Session struct {
 	// teardown); nil for non-channel sessions. Invoked from Manager.remove,
 	// whose map-delete-under-lock guarantees a single call.
 	release   func()
-	greetOnce sync.Once // channel greeting spoken at most once, on engine Ready
+	greetOnce sync.Once // on engine Ready or audio-only peer connection
 
 	// turnMode is this session's resolved turn-taking mode, frozen at create:
 	// "local" (default) or "server_vad"/"smart_turn" (cloud VAD, qwen mode
@@ -644,6 +644,22 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 
+	s := &Session{
+		ID: sessionID, mgr: m, asr: m.asr,
+		ctx: ctx, cancel: cancel, createdAt: time.Now(),
+		bundle: bundle, release: onRelease, tools: newToolRegistry(),
+	}
+	if bundle != nil && bundle.AudioOnly {
+		peer, err := rtc.NewAudio(m.stun)
+		if err != nil {
+			cancel()
+			return "", "", fmt.Errorf("new audio peer: %w", err)
+		}
+		s.peer = peer
+		s.replies = mediaenc.NewReplyPacer(peer.Audio)
+		return s.negotiate(offerSDP, nil)
+	}
+
 	// Resolve the effective avatar FIRST: it decides which engine can serve this
 	// session, so it has to be known before a worker is picked. avatarID is
 	// forwarded for logging/future use; the worker switches on cond_image (empty
@@ -706,26 +722,28 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 		m.warnNoIdleOnce(avatarID)
 	}
 
-	s := &Session{
-		ID: sessionID, peer: peer, stream: stream, mgr: m,
-		asr: m.asr,
-		ctx: ctx, cancel: cancel,
-		createdAt: time.Now(),
-		idleSet:   idleSet, silencePkt: m.silence(), videoCodec: m.codec(),
-		bundle: bundle, release: onRelease,
-		tools: newToolRegistry(),
-	}
+	s.stream, s.peer = stream, peer
+	s.idleSet, s.silencePkt, s.videoCodec = idleSet, m.silence(), m.codec()
 	// Viewer PLI/FIR -> keyframe: speech frames are re-keyed by the worker,
 	// the idle replay re-enters its loop at a keyframe.
 	peer.SetKeyframeHandler(s.onKeyframeRequest)
 	if idleSet != nil {
 		s.idle = idleSet.Idle
 	}
+	return s.negotiate(offerSDP, &pb.SessionSpec{SessionId: sessionID, AvChunks: true,
+		AvatarId: avatarID, CondImage: condImage,
+		IdleLocal: s.idle != nil, VideoCodec: s.videoCodec})
+}
+
+// Both media paths share the same conversation and peer lifecycle. Only a
+// worker-backed session has a SessionSpec and waits for engine readiness.
+func (s *Session) negotiate(offerSDP string, spec *pb.SessionSpec) (string, string, error) {
+	m, sessionID, peer, bundle := s.mgr, s.ID, s.peer, s.bundle
 	s.fsm = newConvFSM(func(ev Event) {
 		s.emitEvent(ev)
 		s.instinctEvent(ev)
 	})
-	if m.instinctSource != nil {
+	if s.replies == nil && m.instinctSource != nil {
 		s.startInstinct(m.instinctSource())
 	}
 
@@ -777,7 +795,7 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 	}
 	s.onClose = func() { m.remove(sessionID) }
 
-	if s.qwenMode() {
+	if s.qwenMode() && s.replies == nil {
 		// Pre-warm the realtime WebSocket so the first turn doesn't pay the
 		// ~1s dial+handshake (qwenConn redials lazily if this races/fails).
 		go func() { _, _ = s.qwenConn() }()
@@ -808,9 +826,24 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 		})
 	}
 
+	var mediaOnce sync.Once
 	peer.PC.OnConnectionStateChange(func(state webrtc.PeerConnectionState) {
 		log.Printf("[session %s] conn state: %s", sessionID, state)
 		switch state {
+		case webrtc.PeerConnectionStateConnected:
+			if s.replies != nil {
+				mediaOnce.Do(func() {
+					go s.replies.Run(s.ctx)
+					if s.qwenMode() {
+						go func() { _, _ = s.qwenConn() }()
+					}
+					// If the offer includes chat, wait for it to open so the
+					// greeting's start and subtitle reach the browser too.
+					if !peer.ExpectsData {
+						s.greet()
+					}
+				})
+			}
 		case webrtc.PeerConnectionStateFailed, webrtc.PeerConnectionStateClosed:
 			m.remove(sessionID)
 		case webrtc.PeerConnectionStateDisconnected:
@@ -840,6 +873,9 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 		s.dcMu.Lock()
 		s.dc = dc
 		s.dcMu.Unlock()
+		if s.replies != nil {
+			dc.OnOpen(s.greet)
+		}
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
 			// application-level ping/pong keepalive
 			if string(msg.Data) == "ping" {
@@ -856,7 +892,7 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 			if tv, ok := raw["type"]; ok {
 				_ = json.Unmarshal(tv, &typ)
 			}
-			if typ == "mouth" {
+			if typ == "mouth" && s.stream != nil {
 				delete(raw, "type")
 				if b, err := json.Marshal(raw); err == nil {
 					_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_SetAction{
@@ -869,33 +905,31 @@ func (m *Manager) create(offerSDP, wantID string, bundle *ClientBundle, onReleas
 		})
 	})
 
-	go s.recvLoop()
+	if spec != nil {
+		go s.recvLoop()
+		if err := s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Start{Start: spec}}); err != nil {
+			m.releaseWorker(sessionID)
+			s.cancel()
+			peer.Close()
+			return "", "", fmt.Errorf("send sessionspec: %w", err)
+		}
 
-	if err := s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Start{
-		Start: &pb.SessionSpec{SessionId: sessionID, AvChunks: true,
-			AvatarId: avatarID, CondImage: condImage,
-			IdleLocal: s.idle != nil, VideoCodec: s.videoCodec},
-	}}); err != nil {
-		m.releaseWorker(sessionID)
-		cancel()
-		peer.Close()
-		return "", "", fmt.Errorf("send sessionspec: %w", err)
-	}
-
-	// Apply saved mouth-blend defaults right after SessionSpec on the ordered
-	// stream (worker has created the session before it applies). wav2lipLS
-	// consumes "mouth:{json}"; other engines ignore it.
-	if m.mouthJSON != nil {
-		if mj := m.mouthJSON(); mj != "" {
-			_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_SetAction{
-				SetAction: &pb.SetAction{Action: "mouth:" + mj}}})
+		// Apply saved mouth-blend defaults right after SessionSpec on the ordered
+		// stream (worker has created the session before it applies). wav2lipLS
+		// consumes "mouth:{json}"; other engines ignore it.
+		if m.mouthJSON != nil {
+			if mj := m.mouthJSON(); mj != "" {
+				_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_SetAction{
+					SetAction: &pb.SetAction{Action: "mouth:" + mj}}})
+			}
 		}
 	}
-
-	answerSDP, err = peer.Answer(offerSDP)
+	answerSDP, err := peer.Answer(offerSDP)
 	if err != nil {
-		m.releaseWorker(sessionID)
-		cancel()
+		if spec != nil {
+			m.releaseWorker(sessionID)
+		}
+		s.cancel()
 		peer.Close()
 		return "", "", fmt.Errorf("answer: %w", err)
 	}
@@ -1029,6 +1063,12 @@ func (s *Session) listenMic(track *webrtc.TrackRemote) {
 	}
 }
 
+func (s *Session) greet() {
+	if s.bundle != nil && s.bundle.Greeting != "" {
+		s.greetOnce.Do(func() { go s.Speak(s.bundle.Greeting) })
+	}
+}
+
 func (s *Session) recvLoop() {
 	for {
 		sf, err := s.stream.Recv()
@@ -1056,9 +1096,7 @@ func (s *Session) recvLoop() {
 			s.venc, s.aenc = venc, aenc
 			// Channel greeting: speak the opening line once, now that the
 			// encoders exist (audio chunks would be dropped before Ready).
-			if s.bundle != nil && s.bundle.Greeting != "" {
-				s.greetOnce.Do(func() { go s.Speak(s.bundle.Greeting) })
-			}
+			s.greet()
 		case *pb.ServerFrame_Video:
 			// x.Video.Data is a complete VP8 frame (worker-side libvpx).
 			if s.venc != nil {
@@ -1160,7 +1198,12 @@ func (s *Session) State() string { return s.fsm.get().String() }
 // subtitleLag approximates the fixed delay between feeding TTS pcm into the
 // engine and the browser actually playing it (0.96s chunk pairing + pacing +
 // jitter buffer). Subtitles are scheduled on the audio timeline plus this lag.
-const subtitleLag = 800 * time.Millisecond
+func (s *Session) subtitleLag() time.Duration {
+	if s.replies != nil {
+		return 0
+	}
+	return 800 * time.Millisecond
+}
 
 // pcmDur converts a 16k f32 sample count into play duration.
 func pcmDur(samples int) time.Duration {
@@ -1170,21 +1213,24 @@ func pcmDur(samples int) time.Duration {
 // scheduleDC emits a DataChannel event at a wall-clock instant — unless the
 // turn was canceled first (the interrupt path emits its own "end").
 func (s *Session) scheduleDC(ctx context.Context, at time.Time, status, text string) {
-	if d := time.Until(at); d > 0 {
-		time.AfterFunc(d, func() {
-			if ctx.Err() == nil {
-				s.dcEmit(status, text)
-			}
-		})
-		return
+	emit := func() {
+		if s.replies != nil {
+			s.turnMu.Lock()
+			defer s.turnMu.Unlock()
+		}
+		if ctx.Err() == nil {
+			s.dcEmit(status, text)
+		}
 	}
-	if ctx.Err() == nil {
-		s.dcEmit(status, text)
+	if d := time.Until(at); d > 0 {
+		time.AfterFunc(d, emit)
+	} else {
+		emit()
 	}
 }
 
-// Speak runs an echo turn: synthesize text via TTS and feed AudioChunks to the
-// engine. A new Speak cancels any in-flight turn.
+// Speak runs an echo turn in the session's own voice. A new Speak cancels
+// any in-flight turn.
 //
 // Qwen brain mode routes to the cloud model instead: local TTS would answer in
 // a different voice than every other utterance of the session (this is what
@@ -1194,55 +1240,11 @@ func (s *Session) Speak(text string) {
 		s.qwenSpeak(text)
 		return
 	}
-	s.turnMu.Lock()
-	if s.turnCancel != nil {
-		s.turnCancel()
-	}
-	tctx, tcancel := context.WithCancel(s.ctx)
-	s.turnCancel = tcancel
-	s.turnMu.Unlock()
-
-	s.turnStart.Store(time.Now().UnixNano())
-	s.turnTTSSeen.Store(false)
-	s.turnSpkSeen.Store(false)
-	s.turns.Add(1)
+	r := s.beginReply(StateSpeaking)
 	log.Printf("[turn %s] start: %q", s.ID, text)
-	s.dcEmit("start", "")
-
 	go func() {
-		s.speaking.Store(true)
-		s.fsm.to(StateSpeaking, EvAgentSpeechStart, "")
-		defer s.speaking.Store(false)
-		seq := uint64(0)
-		subTitled := false
-		var playhead time.Time
-		err := s.ttsClient().Stream(tctx, text, func(pcm []float32) {
-			if s.turnTTSSeen.CompareAndSwap(false, true) {
-				log.Printf("[turn %s] tts first pcm +%dms", s.ID, s.sinceTurnMs())
-			}
-			if !subTitled {
-				subTitled = true
-				playhead = time.Now()
-				s.scheduleDC(tctx, playhead.Add(subtitleLag), "ing", text)
-			}
-			playhead = playhead.Add(pcmDur(len(pcm)))
-			buf := make([]byte, len(pcm)*4)
-			for i, v := range pcm {
-				binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
-			}
-			_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Audio{
-				Audio: &pb.AudioChunk{PcmF32Le_16K: buf, Seq: seq},
-			}})
-			seq++
-		})
-		if err != nil && tctx.Err() == nil {
-			log.Printf("[session %s] tts error: %v", s.ID, err)
-		}
-		if playhead.IsZero() {
-			s.dcEmit("end", "")
-		} else {
-			s.scheduleDC(tctx, playhead.Add(subtitleLag), "end", "")
-		}
+		defer r.finish()
+		r.synthesize(s.ttsClient(), text)
 	}()
 }
 
@@ -1265,20 +1267,9 @@ func (s *Session) Chat(text string) {
 		s.Speak(text)
 		return
 	}
-	s.turnMu.Lock()
-	if s.turnCancel != nil {
-		s.turnCancel()
-	}
-	tctx, tcancel := context.WithCancel(s.ctx)
-	s.turnCancel = tcancel
-	s.turnMu.Unlock()
-
-	s.turnStart.Store(time.Now().UnixNano())
-	s.turnTTSSeen.Store(false)
-	s.turnSpkSeen.Store(false)
-	s.turns.Add(1)
+	r := s.beginReply(StateThinking)
+	tctx := r.ctx
 	log.Printf("[turn %s] chat start: %q", s.ID, text)
-	s.dcEmit("start", "")
 
 	s.histMu.Lock()
 	s.history = append(s.history, llm.Message{Role: "user", Content: text})
@@ -1289,9 +1280,7 @@ func (s *Session) Chat(text string) {
 	s.histMu.Unlock()
 
 	go func() {
-		s.speaking.Store(true)
-		s.fsm.to(StateThinking, EvAgentThinking, "")
-		defer s.speaking.Store(false)
+		defer r.finish()
 
 		// Sentence pipeline: the slicer feeds completed sentences in, the
 		// speaker goroutine TTS-streams them to the engine strictly in order.
@@ -1302,9 +1291,7 @@ func (s *Session) Chat(text string) {
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
-			seq := uint64(0)
 			llmSeen := false
-			var playhead time.Time // when the next fed pcm will start playing
 			for sent := range sentences {
 				if tctx.Err() != nil {
 					continue // drain
@@ -1314,38 +1301,7 @@ func (s *Session) Chat(text string) {
 					log.Printf("[turn %s] first sentence ready +%dms: %q",
 						s.ID, s.sinceTurnMs(), sent)
 				}
-				subTitled := false
-				err := ttsCli.Stream(tctx, sent, func(pcm []float32) {
-					if s.turnTTSSeen.CompareAndSwap(false, true) {
-						log.Printf("[turn %s] tts first pcm +%dms", s.ID, s.sinceTurnMs())
-						s.fsm.to(StateSpeaking, EvAgentSpeechStart, "")
-					}
-					if !subTitled {
-						subTitled = true
-						if now := time.Now(); playhead.Before(now) {
-							playhead = now
-						}
-						s.scheduleDC(tctx, playhead.Add(subtitleLag), "ing", sent)
-					}
-					playhead = playhead.Add(pcmDur(len(pcm)))
-					buf := make([]byte, len(pcm)*4)
-					for i, v := range pcm {
-						binary.LittleEndian.PutUint32(buf[i*4:], math.Float32bits(v))
-					}
-					_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Audio{
-						Audio: &pb.AudioChunk{PcmF32Le_16K: buf, Seq: seq},
-					}})
-					seq++
-				})
-				if err != nil && tctx.Err() == nil {
-					log.Printf("[session %s] tts error: %v", s.ID, err)
-				}
-			}
-			// "end" when the last fed audio finishes playing (or now if none).
-			if playhead.IsZero() {
-				s.dcEmit("end", "")
-			} else {
-				s.scheduleDC(tctx, playhead.Add(subtitleLag), "end", "")
+				r.synthesize(ttsCli, sent)
 			}
 		}()
 
@@ -1448,7 +1404,7 @@ func (s *Session) Chat(text string) {
 		if err != nil && tctx.Err() == nil {
 			log.Printf("[session %s] llm error: %v", s.ID, err)
 		}
-		if reply != "" {
+		if reply != "" && tctx.Err() == nil {
 			s.histMu.Lock()
 			s.history = append(s.history, llm.Message{Role: "assistant", Content: reply})
 			s.histMu.Unlock()
@@ -1470,21 +1426,26 @@ func (s *Session) ChatVoice(text string, pcm []byte) {
 	s.Chat(text)
 }
 
-// Interrupt barges in: cancel the current turn and tell the engine to drop
-// in-flight generation (bumps gen). The worker falls back to idle.
+// Interrupt cancels the producer and flushes the current playback queue.
 func (s *Session) Interrupt() {
 	s.turnMu.Lock()
 	if s.turnCancel != nil {
 		s.turnCancel()
 		s.turnCancel = nil
 	}
-	s.turnMu.Unlock()
-	if s.qwenMode() {
-		s.qwenCancel() // abort the in-flight cloud response too
+	if s.replies != nil {
+		s.replies.Flush()
 	}
-	s.speaking.Store(false)
+	wasSpeaking := s.speaking.Swap(false)
 	s.fsm.to(StateIdle, EvInterrupted, "")
 	s.dcEmit("end", "")
+	s.turnMu.Unlock()
+	if s.qwenMode() && (wasSpeaking || s.cloudVADMode() || s.replies == nil) {
+		s.qwenCancel() // abort the in-flight cloud response too
+	}
+	if s.replies != nil {
+		return
+	}
 	_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Interrupt{Interrupt: &pb.Interrupt{}}})
 	// Drop the ~0.8s of buffered speech so the barge-in lands instantly.
 	if s.venc != nil {
@@ -1499,9 +1460,13 @@ func (s *Session) IsSpeaking() bool { return s.speaking.Load() }
 
 func (s *Session) close() {
 	log.Printf("[session %s] closing", s.ID)
-	s.qwenClose()
-	_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Close{Close: &pb.Close{}}})
+	if s.stream != nil {
+		_ = s.send(&pb.ClientFrame{Msg: &pb.ClientFrame_Close{Close: &pb.Close{}}})
+	} else {
+		s.replies.Flush()
+	}
 	s.cancel()
+	s.qwenClose()
 	if s.inst != nil {
 		s.inst.Close()
 	}

@@ -41,6 +41,8 @@ type Snapshot struct {
 	// publish time. Zero Mode = snapshot predates the brain group: sessions
 	// inherit the live selection instead.
 	Brain config.Brain `json:"brain"`
+	// AudioOnly is fixed at publish time. Legacy snapshots use avatar workers.
+	AudioOnly bool `json:"audio_only,omitempty"`
 	// Avatar freezes which digital-human appearance this channel speaks as.
 	// Empty = whatever the worker currently has loaded (pre-binding behaviour,
 	// so existing published channels are unaffected).
@@ -153,11 +155,12 @@ func (r *Registry) Bundle(ctx context.Context, ch *Channel) (*session.ClientBund
 		return nil, err
 	}
 	b.Greeting = ch.Snapshot.Greeting
-	b.Avatar = ch.Snapshot.Avatar
-	// Engine is DERIVED, not configured: a baked avatar can only be rendered
-	// by the engine it was baked for, so binding the appearance already
-	// determines the engine. Deriving it keeps the two from disagreeing.
-	b.Engine = avatarcatalog.EngineFor(ch.Snapshot.Avatar)
+	b.AudioOnly = ch.Snapshot.AudioOnly
+	if !b.AudioOnly {
+		b.Avatar = ch.Snapshot.Avatar
+		// A baked avatar can only be rendered by the engine it was baked for.
+		b.Engine = avatarcatalog.EngineFor(b.Avatar)
+	}
 	r.cache[ch.ID] = cachedBundle{version: ch.Version, bundle: b}
 	return b, nil
 }

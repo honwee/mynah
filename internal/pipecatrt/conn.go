@@ -154,10 +154,17 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 		text    string
 		last    time.Time
 	}
+	// ServeEvents consumers expect serialized callbacks. In particular the
+	// watchdog must not end a reply while OnPCM is still writing to its queue.
 	var mu sync.Mutex
 	s := st{}
 	done := make(chan struct{})
-	defer close(done)
+	defer func() {
+		mu.Lock()
+		s.inReply = false
+		close(done)
+		mu.Unlock()
+	}()
 
 	// Reply-end watchdog: no audio for ReplyGap after some audio = reply done.
 	go func() {
@@ -173,14 +180,12 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 					s.inReply = false
 					txt := s.text
 					s.text = ""
-					mu.Unlock()
 					if cb.OnReplyText != nil {
 						cb.OnReplyText(txt)
 					}
 					if cb.OnReplyDone != nil {
 						cb.OnReplyDone(txt)
 					}
-					continue
 				}
 				mu.Unlock()
 			}
@@ -216,28 +221,25 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 			}
 			continue
 		}
+		mu.Lock()
 		switch d.Kind {
 		case KindAudio:
 			a := d.Audio
 			rate, ch := int(a.SampleRate), int(a.NumChannels)
 			if !hasPCMFrame(a.PCM, rate, ch) {
-				continue
+				break
 			}
-			mu.Lock()
 			first := !s.inReply
 			s.inReply = true
-			s.last = time.Now()
-			mu.Unlock()
 			if first && cb.OnReplyStart != nil {
 				cb.OnReplyStart()
 			}
 			if cb.OnPCM != nil {
 				cb.OnPCM(rs.to16kF32(a.PCM, rate, ch))
 			}
+			s.last = time.Now() // backpressure in OnPCM is not a gap from the bot
 		case KindText:
-			mu.Lock()
 			s.text += d.Text.Text
-			mu.Unlock()
 			if cb.OnReplyDelta != nil {
 				cb.OnReplyDelta(d.Text.Text)
 			}
@@ -246,10 +248,8 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 				cb.OnUserText(d.Text.Text)
 			}
 		case KindInterruption:
-			mu.Lock()
 			s.inReply = false
 			s.text = ""
-			mu.Unlock()
 			if cb.OnSpeechStart != nil {
 				cb.OnSpeechStart()
 			}
@@ -257,6 +257,7 @@ func (c *Conn) Serve(ctx context.Context, cb qwenrt.ServeEvents) error {
 			// RTVI / app messages: not needed for lip-sync; log at debug level.
 			log.Printf("[pipecat] message: %.120s", d.Data)
 		}
+		mu.Unlock()
 	}
 }
 
