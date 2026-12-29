@@ -20,6 +20,8 @@
 # ⚠️ host 网络：cored 走 pion WebRTC（ICE 需要 UDP 端口段），且所有 worker
 #    地址都是 127.0.0.1，因此全部 network_mode: host，没有 compose 端口隔离。
 #    postgres 也因此直接暴露在宿主 5432 上——生产务必设强密码（见 .env.prod）。
+#    可用 MYNAH_WORKER_BIND 限制推理服务的监听地址。cored 会将它传给新建的
+#    池内 worker，自身的监听地址和连接目标保持不变。
 #
 # 未纳入本文件：
 #   ollama  宿主系统服务（systemd），仅本地大脑模式用到，且模型缓存重、
@@ -45,6 +47,7 @@ x-musetalk: &musetalk-base
   devices:
     - nvidia.com/gpu=${MUSETALK_GPU:-1}
   environment:
+    - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
     - PERSONALIVE_GEN=/app/gen/python
     - CUDA_VISIBLE_DEVICES=0        # CDI maps the requested GPU to index 0
     - XDG_CACHE_HOME=/cache
@@ -156,6 +159,7 @@ services:
       # touches the allowlisted names in internal/supervisor/docker.go.
       - /var/run/docker.sock:/var/run/docker.sock
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - QWEN_RT_KEY=${QWEN_RT_KEY:?set QWEN_RT_KEY in .env.prod}
       # 待机烘焙链的三个接头（internal/avatarbake）。默认值指向 /data/personalive，
       # 那是 8 卡时代的老盘，早已不存在 —— 不显式给就等于这条链哑着。
@@ -384,6 +388,7 @@ services:
     devices:
       - nvidia.com/gpu=${ASR_GPU:-1}
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - CUDA_VISIBLE_DEVICES=0
       - XDG_CACHE_HOME=/cache
       - TMPDIR=/cache/tmp
@@ -424,6 +429,7 @@ services:
     image: mynah/tts-edge:prod
     container_name: mynah-tts-edge
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - TTS_EDGE_PORT=${TTS_PORT:-8091}
       - TTS_EDGE_DEFAULT_VOICE=${VOICE:-zh-CN-XiaoxiaoNeural}
 

@@ -42,6 +42,8 @@ type Material struct {
 	WorkersDir string `json:"workers_dir,omitempty"`
 	GenDir     string `json:"gen_dir,omitempty"`
 	CacheVolume string `json:"cache_volume,omitempty"`
+	// WorkerBind is cored's optional MYNAH_WORKER_BIND override for new workers.
+	WorkerBind string `json:"-"`
 }
 
 // Validate checks that everything this engine needs is declared AND present on
@@ -187,6 +189,9 @@ func (e Engine) BuildWorkerSpec(m Material, port int) (WorkerSpec, error) {
 		spec.Binds = append(spec.Binds, same(m.AvatarDir), same(filepath.Dir(m.Ckpt)))
 	default:
 		return WorkerSpec{}, fmt.Errorf("未知引擎 %q", e.Name)
+	}
+	if m.WorkerBind != "" {
+		spec.Env = append(spec.Env, "MYNAH_WORKER_BIND="+m.WorkerBind)
 	}
 	return spec, nil
 }

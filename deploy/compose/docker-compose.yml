@@ -7,6 +7,8 @@
 # Usage:  cp .env.example .env  &&  edit  &&  docker compose up -d --build
 # host networking is used because cored does pion WebRTC (ICE needs UDP ranges)
 # and every --worker/--tts/--llm/--asr already targets 127.0.0.1.
+# MYNAH_WORKER_BIND optionally restricts inference listeners. cored forwards
+# it to new pool workers without changing its own listeners or dial addresses.
 name: mynah-dev
 
 x-host: &host
@@ -21,6 +23,8 @@ services:
       dockerfile: deploy/compose/cored.Dockerfile
     image: mynah/cored:dev
     working_dir: /app
+    environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
     volumes:
       - ../../web:/app/web:ro
       - ../../assets:/app/assets:ro
@@ -60,6 +64,7 @@ services:
       dockerfile: deploy/compose/worker-tts-edge.Dockerfile
     image: mynah/tts-edge:dev
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - TTS_EDGE_PORT=${TTS_PORT:-8091}
       - TTS_EDGE_DEFAULT_VOICE=${VOICE:-zh-CN-XiaoxiaoNeural}
 
@@ -78,6 +83,7 @@ services:
     devices:
       - nvidia.com/gpu=${AVATAR_GPU:-2}
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - PERSONALIVE_GEN=/app/gen/python
       - CUDA_VISIBLE_DEVICES=0          # CDI maps the requested GPU to index 0
       - XDG_CACHE_HOME=/cache
@@ -106,6 +112,7 @@ services:
     image: mynah/turn:dev
     working_dir: /app/workers/turn
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - PERSONALIVE_GEN=/app/gen/python
       - TURN_INTRA_OP_THREADS=${TURN_INTRA_OP_THREADS:-4}  # onnx CPU threads (~28ms at 4)
     volumes:
@@ -131,6 +138,7 @@ services:
     devices:
       - nvidia.com/gpu=${FLASHHEAD_GPU:-${AVATAR_GPU:-2}}
     environment:
+      - MYNAH_WORKER_BIND=${MYNAH_WORKER_BIND:-}
       - PERSONALIVE_GEN=/app/gen/python
       - FLASHHEAD_DIR=${FLASHHEAD_DIR:?set FLASHHEAD_DIR in .env (bash deploy/compose/setup-flashhead.sh clones it)}
       - CUDA_VISIBLE_DEVICES=0          # CDI maps the requested GPU to index 0

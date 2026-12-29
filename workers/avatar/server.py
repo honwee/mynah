@@ -59,9 +59,10 @@ FH_DIR = os.environ.get("FLASHHEAD_DIR", "")
 if not FH_DIR:
     raise SystemExit("avatar worker: set FLASHHEAD_DIR to your SoulX-FlashHead checkout")
 ENGINE_DIR = os.path.join(FH_DIR, "worker")
+WORKERS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GEN = os.environ.get("PERSONALIVE_GEN",
                      os.path.join(os.path.dirname(__file__), "..", "..", "gen", "python"))
-for p in (ENGINE_DIR, GEN, FH_DIR):
+for p in (ENGINE_DIR, GEN, FH_DIR, WORKERS_DIR):
     if p not in sys.path:
         sys.path.insert(0, p)
 
@@ -75,6 +76,7 @@ from flash_head.inference import get_infer_params       # noqa: E402
 from avatarengine.v1 import avatarengine_pb2 as pb      # noqa: E402
 from avatarengine.v1 import avatarengine_pb2_grpc as pbg  # noqa: E402
 from avatar_common import read_session_spec             # noqa: E402
+import worker_bind                                      # noqa: E402
 
 
 def scale_bitrate(base, w, h, ref=512 * 512):
@@ -644,6 +646,7 @@ def main():
     ap.add_argument("--blend", default="",
                     help="precomputed <id>.blend.npz (mask+crop_box+face_box), required with --halfbody")
     args = ap.parse_args()
+    host = worker_bind.bind_host()
 
     log.info("loading FlashHeadEngine ...")
     t = time.time()
@@ -693,9 +696,7 @@ def main():
                              avatar_path=boot_avatar, use_face_crop=not args.no_face_crop,
                              halfbody_png=args.halfbody, blend_path=args.blend,
                              face_dims=face_dims), server)
-    server.add_insecure_port(f"[::]:{args.port}")
-    server.start()
-    log.info("AvatarEngine gRPC worker READY on :%d", args.port)
+    worker_bind.start_grpc(server, host, args.port, log, "AvatarEngine gRPC worker")
     server.wait_for_termination()
 
 

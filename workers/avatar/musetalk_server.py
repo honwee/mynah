@@ -32,13 +32,14 @@ log = logging.getLogger("avatar-worker")
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 GEN = os.environ.get("PERSONALIVE_GEN", os.path.join(HERE, "..", "..", "gen", "python"))
-for p in (HERE, GEN):
+for p in (HERE, GEN, os.path.dirname(HERE)):
     if p not in sys.path:
         sys.path.insert(0, p)
 
 from avatarengine.v1 import avatarengine_pb2_grpc as pbg   # noqa: E402
 from avatar_common import AvatarSessionServicer            # noqa: E402
 from musetalk_engine import MuseTalkEngine                 # noqa: E402
+import worker_bind                                         # noqa: E402
 
 
 def main():
@@ -69,6 +70,7 @@ def main():
     ap.add_argument("--h264-codec", default=os.environ.get("PERSONALIVE_H264", "libx264"))
     ap.add_argument("--preroll", type=int, default=int(os.environ.get("PERSONALIVE_PREROLL", "3")))
     args = ap.parse_args()
+    host = worker_bind.bind_host()
 
     for name, p, isdir in (("models-dir", args.models_dir, True),
                            ("musetalk-repo", args.musetalk_repo, True)):
@@ -113,9 +115,7 @@ def main():
         AvatarSessionServicer(engine, dims, idle_frames=None, preroll=args.preroll,
                               h264_codec=args.h264_codec,
                               health_detail="musetalk 1.5 avatar engine"), server)
-    server.add_insecure_port(f"[::]:{args.port}")
-    server.start()
-    log.info("AvatarEngine (musetalk) gRPC worker READY on :%d", args.port)
+    worker_bind.start_grpc(server, host, args.port, log, "AvatarEngine (musetalk) gRPC worker")
     server.wait_for_termination()
 
 

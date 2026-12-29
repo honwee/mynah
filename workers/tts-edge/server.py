@@ -15,7 +15,7 @@ Routes
                                   pcm = s16le mono 24 kHz, streamed as it is synthesized
   POST /v1/audio/voices           501 — cloning is not available on this tier
 
-Env: TTS_EDGE_PORT (8091), TTS_EDGE_DEFAULT_VOICE (zh-CN-XiaoxiaoNeural)
+Env: MYNAH_WORKER_BIND (0.0.0.0), TTS_EDGE_PORT (8091), TTS_EDGE_DEFAULT_VOICE (zh-CN-XiaoxiaoNeural)
 """
 import asyncio
 import json
@@ -26,6 +26,9 @@ import sys
 import time
 
 from aiohttp import web
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import worker_bind
 
 try:
     import edge_tts
@@ -168,8 +171,10 @@ def main():
         web.post("/v1/audio/voices", not_supported),
         web.post("/v1/audio/speech", speech),
     ])
-    log.info("EdgeTTS worker on :%d (default voice %s, ffmpeg=%s)", PORT, DEFAULT_VOICE, bool(FFMPEG))
-    web.run_app(app, host="0.0.0.0", port=PORT, print=None)
+    host = worker_bind.bind_host("0.0.0.0")
+    log.info("EdgeTTS default voice %s, ffmpeg=%s", DEFAULT_VOICE, bool(FFMPEG))
+    # aiohttp reports the listener after binding and raises on bind failure.
+    web.run_app(app, host=host, port=PORT, print=log.info)
 
 
 if __name__ == "__main__":

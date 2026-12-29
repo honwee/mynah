@@ -27,7 +27,9 @@ from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "gen", "python"))
+import worker_bind
 from turn.v1 import turn_pb2 as pb
 from turn.v1 import turn_pb2_grpc as pb_grpc
 
@@ -112,13 +114,12 @@ def main():
     ap.add_argument("--port", type=int, default=9406)
     ap.add_argument("--model", default=MODEL_PATH)
     args = ap.parse_args()
+    host = worker_bind.bind_host()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     servicer = TurnServicer(TurnModel(args.model))
     server = grpc.server(ThreadPoolExecutor(max_workers=4))
     pb_grpc.add_TurnDetectorServicer_to_server(servicer, server)
-    server.add_insecure_port(f"[::]:{args.port}")
-    server.start()
-    log.info("turn worker READY on :%d", args.port)
+    worker_bind.start_grpc(server, host, args.port, log, "turn worker")
     server.wait_for_termination()
 
 

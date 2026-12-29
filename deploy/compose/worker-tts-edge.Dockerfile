@@ -9,6 +9,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg \
 ARG PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
 COPY deploy/compose/requirements-tts-edge.txt /tmp/req.txt
 RUN --mount=type=cache,target=/root/.cache/pip pip install -i "$PIP_INDEX_URL" -r /tmp/req.txt
+COPY workers/worker_bind.py /app/workers/worker_bind.py
 COPY workers/tts-edge /app/workers/tts-edge
 ENV PYTHONUNBUFFERED=1
 WORKDIR /app/workers/tts-edge
