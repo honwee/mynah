@@ -3,9 +3,14 @@
 # FlashHead (Apache-2.0 SoulX-FlashHead) speaks the bundled default portrait, so
 # the only provisioning is: fetch the engine repo + weights, then start the
 # worker. Host needs only git + docker. Idempotent + mirror-aware (China-friendly).
+# Pass --compose to resolve and export the worker settings before provisioning.
 set -euo pipefail
 SETUP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMPOSE_DIR="$SETUP_DIR/../compose"
+if (( $# )); then
+  source "$COMPOSE_DIR/model-env.sh"
+  load_compose_model_env "$COMPOSE_DIR" flashhead "$@"
+fi
 FLASHHEAD_PORT="${FLASHHEAD_PORT:-9421}"
 export HF_ENDPOINT="${HF_ENDPOINT:-https://hf-mirror.com}"   # China-friendly HF mirror
 

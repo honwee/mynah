@@ -13,22 +13,22 @@
 
 <sub>FlashHead 引擎 + 内置半身预设 <b>Luna</b>：一张肖像，引擎渲染整头贴回头到腰画布；待机呼吸和害羞、笑、摇头、眨眼等动作在同一画布上烘焙，<b>本能层</b>在大脑组织语言时就选好动作。内置预设，控制台里直接发布成频道。</sub>
 
-一张肖像、一条命令，得到一个能实时对话、会做表情、能发布成链接的数字人。
+用一张肖像制作能实时对话、会做表情、能发布成链接的数字人。
 引擎、控制台、交付链路全部开源。文档站：https://honwee.github.io/mynah/zh/
 
 **开源、可嵌入的实时数字人引擎 — 全功能开放，无企业版墙。**
 
 WebRTC 流式对话数字人：语音进、唇形同步视频出;形象/TTS/ASR/LLM 引擎可插拔,
-支持视频训练新形象、声音克隆,一条命令的开箱引导。
+支持视频训练新形象、声音克隆和可选的安装向导。
 
 [English](README.md) · [快速开始](#快速开始) · [商业支持](#商业支持) · [许可](LICENSING.md)
 
 </div>
 
-> **硬件门槛先说清楚**:默认 FlashHead 形象引擎需要 **NVIDIA GPU(4090 级)**;
+> **2D 视频**默认使用 FlashHead 形象引擎，需要 **NVIDIA GPU（4090 级）**。
 > 轻量 wav2lipLS 路径可跑在更小的卡上。**一个形象 worker 同时服务一路会话**,
-> 部署规划请先读下面的[容量与扩展](#容量与扩展)。完全没有 GPU?
-> 每个组件都可以指向远程 API。
+> 部署规划请先读下面的[容量与扩展](#容量与扩展)。也可连接远程 worker，
+> 或在浏览器里渲染 VRM 形象。
 
 ## 亮点
 
@@ -53,29 +53,53 @@ offer → 与 Python 形象引擎建立 gRPC 会话 → 喂入 TTS 音频(文本
 
 ## 快速开始
 
-需要一张 NVIDIA 显卡跑形象引擎（wav2lipLS 6GB，256 版权重公开自动下载、384 版在社区群发放；MuseTalk/FlashHead 12GB，两路同时在线 24GB）、一个 LLM 端点（本地 ollama/vLLM 或任意 OpenAI 兼容 API）和一个 TTS。栈默认用 EdgeTTS 起步，让第一次对话不等 TTS 模型下载；控制台里可热切到 Qwen3-TTS（音色克隆）或云端音色。本机没有显卡时，形象 worker 跑在 GPU 机器上、cored 跑在任何地方即可。
+从仓库根目录开始，选择一种模式。完整配置和验证步骤见[快速开始指南](docs/zh/guide/quickstart.md)。
 
-**云镜像一键体验（单机体验版）**：在 AutoDL 用 [Mynah 社区镜像](https://www.codewithgpu.com/i/honwee/mynah/Mynah) 开一台 24GB 显卡实例，执行 `~/mynah/mynahctl start`，再开 SSH 隧道即可，详见[云镜像](https://honwee.github.io/mynah/zh/guide/cloud-images)。
+| 模式 | 形象 worker | PostgreSQL | 浏览器效果 |
+|---|---|---|---|
+| 2D 访客页（`web/user`） | 本机或远端必需 | 直连会话可选 | 接收口型同步的 WebRTC 音视频 |
+| 浏览器本地 VRM 预览（`web/vrm-demo`） | 无需 | 无需 | 本地驱动口型，无服务端会话 |
+| VRM 实时频道（`web/vrm-demo`） | 无需 | 必需，支持 pgvector | 接收已发布的 `audio_only` 频道的 WebRTC 音频 |
 
-最快路径是开箱引导(自动检测/一键安装每个组件,国内网络友好——HF 镜像 +
-ModelScope):
-
-```bash
-python3 deploy/setup/helper.py        # → http://127.0.0.1:9500
-```
-
-或手动 Docker Compose(见 `deploy/compose/README.md`):
+**2D 访客页。** Linux 主机需安装 Git、Docker Compose v2、OpenSSL 1.1.1+，本机显卡需配置 NVIDIA CDI。在 `.env` 中把 `FLASHHEAD_DIR` 设为可写的绝对路径，`FLASHHEAD_GPU` 设为实际显卡编号（通常为 `0`），保留其他必填路径。
 
 ```bash
 cd deploy/compose
-cp .env.example .env && $EDITOR .env
-bash setup-flashhead.sh
-docker compose up -d --build
+test -f .env || cp .env.example .env
+"${EDITOR:-vi}" .env
+bash init-dev-tls.sh
+bash setup-flashhead.sh --compose
+docker compose up -d --build cored flashhead
+docker compose logs -f cored
 ```
+
+用远程 worker 时设置 `AVATAR_ADDR`，跳过本机显卡和 FlashHead 安装步骤，执行 `docker compose up -d --build cored`。看到 `cored listening` 后，打开[开发版 HTTPS](https://localhost:8455/)（自签证书），关闭「语音对话」，点击「开始连接」，选择「Echo 复读」并发送文字。EdgeTTS 需要联网。聊天需另接 LLM，麦克风输入还需 ASR worker。开发栈不配置数据库或管理控制台。
+
+可选向导 `python3 deploy/setup/helper.py` 负责 LLM、TTS 和形象配置，不安装 ASR，也不初始化 TLS。模型路径、wav2lipLS 和生产部署见 [Compose 说明](deploy/compose/README.md)。
+
+**浏览器本地 VRM 预览。** 准备 Python 3 和支持 WebGL 2、能访问 jsDelivr 的浏览器，启动静态文件服务。
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web/vrm-demo
+```
+
+打开[本地预览](http://127.0.0.1:8000/)，点击 **Play demo**，观察 Pip 随测试音开合嘴巴。无需 cored 或服务端显卡。
+
+**VRM 实时频道。** 准备 Go 1.26、TTS 服务和独立数据库，将连接串写入 `DATABASE_URL`。给动态池分配一段空闲端口，即可在没有形象 worker 的情况下启动。
+
+```bash
+go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_URL}" \
+  --worker-pool 127.0.0.1:9414-9419 --web web/vrm-demo \
+  --tts http://127.0.0.1:8091 --voice zh-CN-XiaoxiaoNeural --stun= --ice-tcp 127.0.0.1:8444
+```
+
+通过管理 API [发布 `audio_only` 频道](web/vrm-demo/README.md#live-replies)，设置 slug 为 `avatar-lab`。打开[实时实验室](http://127.0.0.1:8020/?slug=avatar-lab)，点击 **Connect**，再用 **Speak** 朗读文字。浏览器根据收到的语音渲染口型，不上传麦克风或视频。
+
+**云镜像一键体验（单机体验版）**：在 AutoDL 用 [Mynah 社区镜像](https://www.codewithgpu.com/i/honwee/mynah/Mynah) 开一台 24GB 显卡实例，执行 `~/mynah/mynahctl start`，再开 SSH 隧道即可，详见[云镜像](https://honwee.github.io/mynah/zh/guide/cloud-images)。
 
 ## 硬件要求
 
-**按你想跑的档位**（数字均在 RTX 4090 上实测，单 worker 稳态显存；控制台会按你的显卡重新算容量）：
+**2D 视频的硬件档位**（数字均在 RTX 4090 上实测，单 worker 稳态显存；控制台会按你的显卡重新算容量）：
 
 | 档位 | 形象引擎 | 显存 | 能跑的卡 |
 |---|---|---|---|

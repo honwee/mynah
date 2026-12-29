@@ -1,109 +1,124 @@
 ---
-title: 15 分钟跑通
+title: 快速开始
 ---
 
-# 15 分钟跑通
+# 快速开始
 
-三条路，按你手里有什么选。终点都一样：一个能对着说话的数字人网页，加一个管理它的控制台。
+根据浏览器里想看到的效果选择一种模式。只有 2D 访客页需要服务端形象 worker。
 
-<img src="/screens/visitor.jpg" alt="访客页：已发布频道里的数字人" style="border:1px solid #e5e7eb;border-radius:8px">
+| 模式 | 形象 worker | PostgreSQL | 首次验证 |
+|---|---|---|---|
+| [2D 访客页](#visitor) · `web/user` | 本地或远程 | 直连会话可选 | 看数字人朗读输入的文字 |
+| [浏览器本地 VRM 预览](#preview) · `web/vrm-demo` | 无需 | 无需 | 看 Pip 随测试音开合嘴巴 |
+| [VRM 实时频道](#live) · `web/vrm-demo` | 无需 | 必需 | 听已发布的 `audio_only` 频道朗读 |
 
-
-| 你有什么 | 走哪条 | 耗时 |
-|---|---|---|
-| 只有一台笔记本 | [路线 C：无显卡，推理走云端](#路线-c-无显卡) | 15 分钟 |
-| 一台带 NVIDIA 显卡（6GB 以上）和 Docker 的 Linux 机器 | [路线 B：Docker Compose](#路线-b-docker-compose-有显卡) | 20–30 分钟 |
-| AutoDL / UCloud 的 GPU 实例 | [云镜像](./cloud-images) | 镜像发布后 5 分钟 |
-
-第一天不花钱：默认语音是 **EdgeTTS**（免费、只用 CPU、需要能访问外网）。之后在控制台切 Qwen3-TTS 或云端 key，不用重启。见 [TTS 三档](./tts)。
-
-## 各部分跑在哪
-
-```
-浏览器 ──WebRTC──▶ cored（Go 实时核心 + 管理控制台）
-                     ├─ 数字人引擎 worker（GPU：wav2lipLS / FlashHead / MuseTalk）← 可远程
-                     ├─ ASR worker（SenseVoice，约 1.4GB 显存）                  ← 可远程
-                     ├─ TTS（默认 EdgeTTS · Qwen3-TTS · 云端）                   ← HTTP，随处
-                     ├─ LLM（ollama · vLLM · 任何 OpenAI 兼容接口）               ← HTTP，随处
-                     └─ Postgres（控制台、知识库、频道）
-```
-
-真正需要显卡的只有数字人引擎。其它都是 HTTP 端点，指到哪都行。
-
-## 路线 B：Docker Compose（有显卡）
-
-前置：Docker 25+ 与 Compose v2、NVIDIA 驱动、`nvidia-container-toolkit` 并启用 CDI：
+每种模式都从仓库根目录开始操作。
 
 ```bash
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-docker run --rm --device nvidia.com/gpu=0 ubuntu:22.04 nvidia-smi -L   # 应列出一张卡
+git clone https://github.com/honwee/mynah.git
+cd mynah
 ```
 
-### 1. 克隆并配置
+## 2D 访客页 {#visitor}
 
-```bash
-git clone https://github.com/honwee/mynah.git && cd mynah/deploy/compose
-cp .env.example .env
-$EDITOR .env        # 填 PL_MODELS_DIR（模型目录）、AVATAR_GPU、端口
-```
+开发栈运行 cored、Smart Turn 轮次检测和 EdgeTTS（只用 CPU，需要外网）。形象 worker 可在本机运行，也可连接远端。访客页直接调用 `/offer`。**开发版 Compose 不配置数据库或管理控制台。** 如需发布视频频道或使用控制台，见[部署](./deploy)。
 
-`.env` 里的文件路径故意**没有默认值**。漏填一个，`docker compose up` 会直接停下并点名，而不是悄悄建一堆空目录。
-
-### 2. 准备模型
-
-首启向导会检测缺什么并一键安装，下载走镜像（默认对国内网络友好；海外设 `HF_ENDPOINT=https://huggingface.co`）：
-
-```bash
-python3 ../setup/helper.py          # → http://127.0.0.1:9500，每个组件点「一键安装」
-```
-
-若选用最轻量的 wav2lipLS，请按 [wav2lipLS 配置与启动说明](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)完成第 2、3 步。下方默认命令启动的是 FlashHead。
-
-### 3. 启动
-
-```bash
-docker compose up -d --build
-docker compose logs -f cored         # 等到出现 "worker healthy"
-```
-
-打开 `https://<host>:8455/`（开发栈），点 **开始对话**。麦克风要求安全来源，所以页面是 HTTPS，首次是自签证书；点「继续访问」，或把正式证书放进 `tls/`（见[部署](./deploy)）。
-
-### 4. 登录控制台
-
-控制台在管理端口（生产栈 `https://<host>:9443/`）。初始管理员密码只在 cored 日志里打印**一次**：
-
-```bash
-docker compose logs cored | grep "initial admin"
-```
-
-首次登录会强制改密。
-
-<img src="/screens/login.png" alt="控制台登录" style="border:1px solid #e5e7eb;border-radius:8px">
-
-
-## 路线 C：无显卡
-
-`cored` 和控制台放在任何机器上，重的部分指到别处：
-
-| 组件 | 可以放哪 | 配置 |
-|---|---|---|
-| 数字人引擎 | 按小时租的 GPU 机器 | `AVATAR_ADDR=host:port` |
-| LLM | 任何 OpenAI 兼容接口 | `LLM_URL`、`LLM_MODEL`、`LLM_KEY` |
-| TTS | EdgeTTS（免费）或任何 `/v1/audio/speech` 服务 | `TTS_URL`、`VOICE` |
-| ASR | 远程 SenseVoice worker，或改用 Qwen 云端对话大脑（它自带识别） | `ASR_ADDR` 或 控制台 → 对话大脑 |
-
-数字人引擎是唯一必须有 GPU 的部分，因为嘴是它画的。最省事的来源是一台跑着[云镜像](./cloud-images)的 AutoDL / UCloud 实例，把它的 `host:port` 填进 `AVATAR_ADDR`。
+Linux 主机需安装 Bash、Git、Docker 25+、Compose v2 和 OpenSSL 1.1.1+。首次克隆后，先在**宿主机**准备开发证书，再启动 cored。
 
 ```bash
 cd deploy/compose
-cp .env.example .env
-# AVATAR_ADDR=1.2.3.4:9420  LLM_URL=https://api.example.com/v1  LLM_KEY=sk-...  TTS_URL=http://127.0.0.1:8091
-docker compose up -d --no-deps cored tts-edge
+test -f .env || cp .env.example .env
+bash init-dev-tls.sh
 ```
 
-## 下一步
+脚本在仓库根目录生成 `tls/cored.crt` 和 `tls/cored.key`。cored 以只读方式挂载该目录。再次执行会复用有效的本地证书和私钥，文件不全或无效时会停止并保留原文件。使用实际域名时，请按 [TLS 配置](./deploy#tls)提供匹配的证书。
 
-- [硬件要求与引擎选择](./hardware)：哪张卡跑哪个引擎，实测显存。
-- [控制台总览](./console)：每一页是干什么的。
-- [发布频道](./channels)：把调好的配置变成一个可以发出去的链接。
-- [嵌入](./embed)：20 行代码把数字人放进你自己的页面。
+编辑 `.env`，保留所有必填路径，从下面的形象方案中选一种。单机部署可设 `MYNAH_WORKER_BIND=127.0.0.1`，仅允许本机访问推理端口。
+
+### 本机 GPU {#路线-b-docker-compose-有显卡}
+
+安装 NVIDIA 驱动和支持 CDI 的 NVIDIA Container Toolkit。以第 0 张卡为例，确认 Docker 能列出该设备。
+
+```bash
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+docker run --rm --device nvidia.com/gpu=0 ubuntu:22.04 nvidia-smi -L
+```
+
+使用 **FlashHead** 时，设置 `FLASHHEAD_GPU=0`、`AVATAR_ADDR=127.0.0.1:9421`，并将 `FLASHHEAD_DIR` 设为可写的绝对路径。安装脚本下载引擎和权重，默认肖像已随仓库提供。
+
+```bash
+bash setup-flashhead.sh --compose
+docker compose up -d --build cored flashhead
+```
+
+显存较小时可选 **wav2lipLS**。设置 `AVATAR_GPU=0`、`AVATAR_ADDR=127.0.0.1:9420`、`FACE_SIZE=256` 和绝对路径 `PL_MODELS_DIR`。准备来源可信的[已烘焙形象](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)，或设置 `DEFAULT_AVATAR_URL`。此时跳过上面的 FlashHead 命令，改用下方命令。安装脚本会启动形象 worker。
+
+```bash
+bash ../setup/wav2lipls.sh --compose
+docker compose up -d --build cored
+```
+
+加上 `--compose` 时，非空的 shell 环境变量优先，其次取 `deploy/compose/.env` 中同名变量最后一次赋值。请直接填写绝对路径，脚本不会执行文件内容。省略该参数时，wav2lipLS 沿用 shell 环境变量和仓库内默认路径，FlashHead 下载脚本仍会读取 `.env` 中的 `FLASHHEAD_DIR`。
+
+<a id="路径-c-没有-gpu"></a>
+
+### 远程形象 worker {#路线-c-无显卡}
+
+将 `AVATAR_ADDR` 设为已运行的 worker 的内网 `主机:端口`。跳过本机 GPU 配置和模型下载，只启动 cored 和它依赖的服务。
+
+```bash
+docker compose up -d --build cored
+```
+
+### 验证访客页
+
+执行 `docker compose logs -f cored`，等待日志出现 `worker <address> healthy` 和 `cored listening`。打开[开发版 HTTPS](https://localhost:8455/)（自签证书）或[本机 HTTP](http://127.0.0.1:8050/)。
+
+1. 关闭「语音对话」，点击「开始连接」。
+2. 看到会话 ID 后，选择「Echo 复读」，输入一句话并点击「发送」。应能听到朗读，看到口型同步的视频。形象 worker 就绪后，复读只需再接入 TTS。
+3. 要用「Chat LLM」，请设置 `LLM_URL`、`LLM_MODEL` 和可选的 `LLM_KEY`。麦克风对话还需要在 `ASR_ADDR`（默认 `127.0.0.1:9402`）提供语音识别服务，并在安全来源下允许浏览器使用麦克风。改动 `.env` 后重新创建 cored 容器。
+
+可选向导 `python3 ../setup/helper.py` 在 `http://127.0.0.1:9500/` 提供 LLM、TTS 和形象配置。它**不负责安装 ASR 或初始化 TLS**。向导在本地安装的 Qwen3-TTS 与 EdgeTTS 默认占用同一端口。详见 [Compose 说明](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md)。
+
+## 浏览器本地 VRM 预览 {#preview}
+
+准备 Python 3 和支持 WebGL 2、能访问 jsDelivr 的浏览器。无需启动 cored、下载模型或配置服务端显卡。
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web/vrm-demo
+```
+
+用 Chrome 或 Edge 打开[本地实验室](http://127.0.0.1:8000/)，点击 **Play demo**。Pip 会随五个测试音切换口型，在间隙闭嘴。点击 **Stop** 停止播放，用 **Load model** 加载自己的独立 VRM 文件。麦克风输入只在浏览器内驱动音量表和口型。
+
+## VRM 实时频道 {#live}
+
+沿用上述浏览器，准备 Go 1.26、可用的 [TTS 服务](./tts)和支持 pgvector 的独立 PostgreSQL 数据库。将其连接串写入环境变量 `DATABASE_URL`。cored 启动时会清理频道会话记录，请勿与正在运行的实例共用数据库。
+
+如果还没有 TTS 服务，可在装有 Docker Compose v2 的 Linux 主机上仅启动 EdgeTTS。它需要访问外网。
+
+```bash
+(cd deploy/compose && MYNAH_WORKER_BIND=127.0.0.1 docker compose --env-file .env.example up -d --build tts-edge)
+```
+
+用一段空闲端口配置动态池，允许 cored 在没有形象 worker 时启动。使用固定的 `--worker` 会等待形象 worker 就绪。下例假定 EdgeTTS 运行在 8091 端口。
+
+```bash
+go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_URL}" \
+  --worker-pool 127.0.0.1:9414-9419 --web web/vrm-demo \
+  --tts http://127.0.0.1:8091 --voice zh-CN-XiaoxiaoNeural \
+  --stun= --ice-tcp 127.0.0.1:8444
+```
+
+另开终端，调用 `127.0.0.1:9080` 上的[管理 API](/api/admin-api)。首次启动时，用 cored 日志中仅显示一次的初始密码登录 `admin`，通过 `POST /api/v1/auth/password` 改密。将 `POST /api/v1/auth/login` 返回的 `data.token` 保存到 `ADMIN_TOKEN`。执行下方命令，发布仅供本机测试的公开频道。
+
+```bash
+curl -fsS http://127.0.0.1:9080/api/v1/channels \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"Avatar lab","slug":"avatar-lab","audio_only":true,"max_concurrent":1,"greeting":"你好"}'
+```
+
+打开[实时实验室](http://127.0.0.1:8020/?slug=avatar-lab)，点击 **Connect**。应听到欢迎语，浏览器接收一条 WebRTC 音轨并在本地渲染口型。**Speak** 让 TTS 朗读输入的文字，**Interrupt** 可打断。页面不上传麦克风或视频，这项测试无需 LLM 或 ASR。
+
+`audio_only` 在创建频道时确定。普通视频频道和直接调用 `/offer` 仍需形象 worker。实验室地址使用 `/?slug=…`，受保护的频道另加 `&k=VISITOR_TOKEN`。不要把管理员凭据放入访客链接。
+
+生产 TLS、worker 访问限制、会话令牌和 MuseTalk 烘焙目录的配置见[部署](./deploy)。

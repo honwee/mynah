@@ -1,93 +1,92 @@
-# Mynah — dev/debug docker-compose stack
+# Mynah — development with Docker Compose
 
-One-command bring-up of the parts of the cored stack you iterate on: **cored**
-(Go realtime core), the **avatar worker** (FlashHead by default), and the
-**turn-detector**.
-TTS, LLM (ollama), ASR and Postgres stay as host-native services — the containers
-reach them over the host network. The stack is safe to run **in parallel** to
-another cored deployment on the same host: pick fresh ports + a dedicated GPU
-in `.env` and it never disturbs it.
+| Mode | Requirements | Expected result |
+|---|---|---|
+| 2D visitor (`web/user`) | cored, TTS and a local or remote avatar worker. Direct sessions can run without a DB. | WebRTC audio and lip-synced video |
+| Browser-only VRM preview (`web/vrm-demo`) | Static HTTP server, WebGL 2 and access to jsDelivr. No cored, worker or DB. | Pip animates to local audio |
+| Live VRM (`web/vrm-demo`) | cored, TTS, PostgreSQL with pgvector and a published `audio_only` channel. No avatar worker. | Browser renders the avatar from incoming WebRTC audio |
 
-## 开箱即用：首启引导向导 (recommended for a fresh clone)
-
-A fresh clone has no LLM / TTS / ASR / avatar provisioned yet. Instead of wiring
-them by hand, run the **setup wizard** — a tiny standalone helper (stdlib Python,
-no deps) that detects each component, **one-click installs** what's missing (model
-downloads + service start, mirror-aware for CN networks, live progress), and lights
-up green when ready:
+Both Compose files serve the 2D visitor. For the VRM lab, start at the repository root. For detailed instructions in [English](../../docs/guide/quickstart.md) or [简体中文](../../docs/zh/guide/quickstart.md), see the quickstart.
 
 ```bash
-python3 deploy/setup/helper.py        # → http://127.0.0.1:9500
+# Browser-only preview. Open http://127.0.0.1:8000/ and click Play demo.
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web/vrm-demo
 ```
 
-Open it in a browser, click **一键安装** on each red component, then **启动数字人**.
-The wizard is intentionally *not* part of cored (cored stays a pure engine) and
-needs no DB/admin-console — it serves its own page and drives the mirror-aware
-scripts in `deploy/setup/*.sh`. Mirrors are overridable (`HF_ENDPOINT`,
-`TTS_MODEL_REPO`, …). Power users can run the scripts directly, e.g.
-`bash deploy/setup/setup-flashhead.sh`.
+For live VRM, use Go 1.26, a dedicated database DSN in `DATABASE_URL` and a matching TTS service and voice. An unused `--worker-pool` range lets cored start without a worker.
 
-The rest of this doc is the manual/advanced path.
+```bash
+go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_URL}" \
+  --worker-pool 127.0.0.1:9414-9419 --web web/vrm-demo \
+  --tts http://127.0.0.1:8091 --voice en-US-AriaNeural --stun= --ice-tcp 127.0.0.1:8444
+```
 
-## Prerequisites (one-time, on the host)
+[Publish the lab channel](../../web/vrm-demo/README.md#live-replies) via the admin API on `127.0.0.1:9080`. Open [the live lab](http://127.0.0.1:8020/?slug=avatar-lab), click **Connect** and try **Speak**. The page receives audio only and sends no microphone or video.
 
-- Docker 25+ with Compose v2 (verified: Docker 28.5, Compose v2.40).
-- NVIDIA driver + `nvidia-container-toolkit`.
-- **Enable GPU-in-docker via CDI** (does *not* restart the Docker daemon, so it
-  won't bounce other running containers):
+## Dev Compose prerequisites for 2D
+
+`docker-compose.yml` starts cored, FlashHead, Smart Turn and EdgeTTS. It uses host networking. Pick free ports, and allow outbound internet for EdgeTTS. **No DB or admin console is configured.** Supply your own LLM for chat and an ASR worker for voice input.
+
+- Linux, Bash, Git and OpenSSL 1.1.1+ on the host.
+- Docker 25+ with Compose v2.
+- For a local avatar worker, an NVIDIA driver and NVIDIA Container Toolkit with CDI. Check the GPU you intend to use.
+
   ```bash
   sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-  # sanity check: should print one GPU
-  docker run --rm --device nvidia.com/gpu=2 ubuntu:22.04 nvidia-smi -L
+  docker run --rm --device nvidia.com/gpu=0 ubuntu:22.04 nvidia-smi -L
   ```
-  Re-run the `generate` step whenever GPUs are added/removed.
 
-## Configure
+## Configure and initialize dev TLS
+
+Start at the repository root. Run the remaining Compose commands from `deploy/compose`.
 
 ```bash
 cd deploy/compose
-cp .env.example .env
-$EDITOR .env        # set AVATAR_GPU, ports, model paths, voice
+test -f .env || cp .env.example .env
+"${EDITOR:-vi}" .env
+bash init-dev-tls.sh
 ```
 
-Key knobs (`.env`): `AVATAR_GPU` (CDI index), `CORED_HTTP_PORT`/`CORED_TLS_PORT`,
-`FLASHHEAD_PORT`/`TURN_PORT`, and the service URLs (`TTS_URL`/`LLM_URL`/`LLM_KEY`
-for a cloud LLM/`ASR_ADDR`).
+- Keep required paths populated, even for inactive profiles. Compose interpolates the whole file. Replace the sample `/srv` paths with absolute paths on your host. Set `FLASHHEAD_GPU` or `AVATAR_GPU` to your CDI index. The example uses `2`. A single card is usually `0`.
+- For local HTTPS, the host command creates `tls/cored.crt` and `tls/cored.key` (mode `0600`) in the repository root. The self-signed certificate covers `localhost`, `127.0.0.1` and `::1` for 365 days. The container mounts `tls/` read-only. A valid local pair is reused. If one file is missing, invalid or mismatched, restore a matching pair or move the files aside before retrying. Fix excessive key permissions with `chmod 600 ../../tls/cored.key`.
+- For a real hostname, supply trusted files in `tls/` and set `CORED_TLS_CERT` and `CORED_TLS_KEY` relative to `/app`. The initializer only handles the dev filenames. Production uses separate paths.
 
-The default avatar engine is **FlashHead** (Apache-2.0). It speaks the **bundled
-default portrait** (`workers/avatar/assets/mynah-default.jpg`) — no baked
-asset to host. Its engine repo + weights are **not vendored**; fetch them once:
+### How the installers resolve model paths
 
-```bash
-bash deploy/compose/setup-flashhead.sh   # clones SoulX-FlashHead + downloads weights (mirror-aware) into FLASHHEAD_DIR
-```
+`--compose` reads single-line assignments from `deploy/compose/.env` as data. A nonempty shell value wins, then the last assignment in the file. Blank optional values use script defaults. Quote paths containing spaces or `#`. Write literal absolute paths without `~`, substitutions or variable references. The installers never source `.env`.
 
-Set `FLASHHEAD_AVATAR` to use your own portrait, or `FLASHHEAD_IDLE_DIR` to a baked
-idle loop (optional — blank falls back to generated-silence idle). The setup wizard
-runs this for you.
+| Command in `deploy/compose` | Behavior with `--compose` |
+|---|---|
+| `bash setup-flashhead.sh --compose` | Fetch the engine and weights into `FLASHHEAD_DIR`. |
+| `bash ../setup/avatar.sh --compose` | Resolve `FLASHHEAD_DIR` before provisioning and start `flashhead` with the same mount. |
+| `bash ../setup/wav2lipls.sh --compose` | Fetch the checkpoint, bake and HuBERT under `PL_MODELS_DIR` and start `avatar` with those paths. |
+
+The selected root must be an absolute model directory. Avoid the filesystem root, `..` segments and colons. The installers also read the worker's GPU and port, `HF_ENDPOINT` and, for wav2lipLS, the asset paths, download URLs and `FACE_SIZE`. To use Hugging Face directly set `HF_ENDPOINT=https://huggingface.co`.
+
+The launchers export the resolved paths to their own Compose process. A later, separate `docker compose` command still needs the same settings in your shell or `.env`.
+
+Without the flag, wav2lipLS uses shell settings and defaults to `<checkout>/.data/models`. FlashHead provisioning still checks the shell and `.env` for `FLASHHEAD_DIR` before falling back to `<checkout>/.data/SoulX-FlashHead`. The unflagged launchers retain their existing shell defaults.
 
 ## Run
 
+For the default **FlashHead** worker, set `FLASHHEAD_DIR` to a writable absolute path and `AVATAR_ADDR=127.0.0.1:9421`. Setup clones SoulX-FlashHead and fetches its weights. It uses the bundled portrait `workers/avatar/assets/mynah-default.jpg`. Optional settings are `FLASHHEAD_AVATAR` and `FLASHHEAD_IDLE_DIR`.
+
 ```bash
-bash setup-flashhead.sh                 # one-time: fetch FlashHead engine + weights
-docker compose up -d --build           # build images + start cored, flashhead, turn
+bash setup-flashhead.sh --compose
+docker compose up -d --build cored flashhead
 docker compose ps
-docker compose logs -f cored           # cored should log "worker healthy: ..."
+docker compose logs -f cored
 ```
 
-> **Turn-detection** runs by default: the `turn` worker is **Smart Turn v3.2**
-> (Pipecat, BSD-2), an audio end-of-turn model bundled in-repo
-> (`workers/turn/models/smart-turn-v3.2.onnx`) — nothing to download. It judges
-> the just-finished utterance's waveform in parallel with ASR (~28ms on CPU).
-> The slot stays pluggable: any worker speaking `proto/turn/v1` works, or unset
-> `--turn-detector` and cored answers each utterance.
+For a **remote worker**, set `AVATAR_ADDR` to its private `host:port`. Skip local model downloads and start `docker compose up -d --build cored`. Compose also starts `turn` and `tts-edge`. For the lighter local worker, use the [wav2lipLS instructions](#alternative-avatar-engine-wav2lipls-opt-in-profile) instead.
 
-Open `https://<host>:${CORED_TLS_PORT}/` (mic needs a secure origin / TLS).
+Wait for `worker <address> healthy` and `cored listening`. Open [dev HTTPS](https://localhost:8455/) (self-signed) or [loopback HTTP](http://127.0.0.1:8050/). Disable **语音对话**, click **开始连接**, choose **Echo 复读** and send text. Expect speech and lip-synced video.
 
-Bring up a subset (e.g. cored against an already-running host worker):
-```bash
-docker compose up -d --no-deps cored
-```
+For chat, set `LLM_URL`, `LLM_MODEL` and optionally `LLM_KEY`. For microphone input, also set `ASR_ADDR` and use a secure origin. The bundled Smart Turn detector judges the end of an utterance. A separate ASR worker handles transcription. With the Python dependencies and SenseVoiceSmall and FSMN-VAD models already installed, `bash ../../workers/asr/run_asr_worker.sh 0 9402` starts that worker on GPU 0.
+
+### Optional setup wizard
+
+`python3 ../setup/helper.py` opens a setup service at `http://127.0.0.1:9500/` for LLM, TTS and avatar provisioning or connection. It writes a managed block in `.env` and runs the launchers without `--compose`. It does not install ASR, initialize TLS or configure a database. Local TTS installation runs Qwen3-TTS. Avoid a port conflict with EdgeTTS on `8091`. **Launch** runs `docker compose up -d cored` with its dependencies, so the avatar worker must already be provisioned.
 
 ## Alternative avatar engine: wav2lipLS (opt-in profile)
 
@@ -106,23 +105,19 @@ The worker checks the weights and logs an override to **192px** for this file.
 Native 256 and 384 checkpoints keep their own resolutions.
 
 Supply a baked avatar under `$PL_MODELS_DIR/avatars/personalive-default/`
-(`full_imgs/`, `face_imgs/`, `coords.pkl`) or export `DEFAULT_AVATAR_URL` for setup.
+(`full_imgs/`, `face_imgs/`, `coords.pkl`) or set `DEFAULT_AVATAR_URL` for setup.
 Use square 192px face crops for the public file. The worker also accepts uniform
 256px crops and logs when it downsizes them in memory. Full frames stay unchanged.
 
-Run from `deploy/compose`. Setup reads shell variables, so export the same values
-as in `.env` (including any custom `AVATAR_DIR` or `WAV2LIPLS_CKPT`).
-Setup also fetches HuBERT. Name the services to avoid starting FlashHead.
+Set `AVATAR_ADDR=127.0.0.1:9420` in `.env`, choose `AVATAR_GPU`, and set `PL_MODELS_DIR`. If overriding `WAV2LIPLS_CKPT`, `AVATAR_DIR` or `WAV2LIPLS_HUBERT_DIR`, use absolute paths beneath that root. The worker mounts it read-only at the same path. You can set `WAV2LIPLS_CKPT_URL` and `DEFAULT_AVATAR_URL` in `.env` for this setup mode. Use only trusted downloads.
 
 ```bash
-export PL_MODELS_DIR=/srv/mynah/models FACE_SIZE=256 AVATAR_GPU=0
-bash ../setup/wav2lipls.sh
-AVATAR_ADDR=127.0.0.1:9420 docker compose --profile wav2lipls up -d --build cored avatar turn
+bash ../setup/wav2lipls.sh --compose
+docker compose up -d --build cored
+docker compose --profile wav2lipls logs -f avatar cored
 ```
 
-Each engine has its own `*_GPU` knob in `.env`; they default to the same GPU as
-`avatar` since you normally run one at a time. Build an engine's image without
-starting it: `docker compose --profile flashhead build flashhead`.
+Setup downloads missing assets and runs `docker compose --profile wav2lipls up -d --build avatar`. Naming `cored` in the next command avoids starting FlashHead.
 
 ### FlashHead cold start (torch.compile)
 
@@ -141,12 +136,7 @@ cover the trace/guards, so even a warm cache stays ~124s with compile on.
 
 The compose default is **compile OFF** (`FLASHHEAD_COMPILE_MODEL=0` /
 `FLASHHEAD_COMPILE_VAE=0`): a 14s cold start at 1.56× realtime beats a 139s one at
-2.28× for a dev/demo stack. The gates need the `flashhead-compile-env.patch` applied
-to the bind-mounted SoulX-FlashHead repo:
-
-```bash
-cd "$FLASHHEAD_DIR" && patch -p1 < /path/to/deploy/compose/flashhead-compile-env.patch
-```
+2.28× for a dev/demo stack. `setup-flashhead.sh` applies the compile toggles to the bind-mounted repo automatically.
 
 Set both to `1` in `.env` to restore max throughput headroom (e.g. if you need the
 2.28× margin for heavy interrupt/jitter). The `avatartrain` worker defaults compile
@@ -176,74 +166,65 @@ Repos (`LIVEPORTRAIT_DIR`/`FLASHHEAD_DIR`) + model weights are
 bind-mounted read-only; output dirs (`TRAIN_ARTIFACT_DIR`/`MOTION_PKL_DIR`/`BAKE_DIR`/
 `BAKE_CACHE_DIR`) read-write. Idle baking also needs an external `render_neutral.py`
 (`RENDER_NEUTRAL`, not shipped here) and, for half-body mode, face-parse weights
-(`FACEPARSE_DIR`). ⚠️ InsightFace (LivePortrait) + FlashHead + Wav2Lip are
-research/non-commercial — the image only *references* the bind-mounted weights, it
-does not vendor them.
+(`FACEPARSE_DIR`). Check [licensing](../../LICENSING.md) for the components you use.
 
 ## Dev loop
 
 | You changed… | Do this |
 |---|---|
 | Go (`cmd/`, `internal/`, `app/`) | `docker compose up -d --build cored` |
-| Python worker code (`workers/…`) | `docker compose restart avatar` (code is bind-mounted, no rebuild) |
-| Python deps (`requirements-*.txt`) | `docker compose up -d --build avatar` |
-| Ports / model paths / voice (`.env`) | `docker compose up -d` |
+| FlashHead worker code | `docker compose restart flashhead` (code is bind-mounted) |
+| Python deps (`requirements-*.txt`) | `docker compose up -d --build flashhead` |
+| Ports / model paths / voice (`.env`) | `docker compose up -d cored flashhead` |
 
-Logs: `docker compose logs -f avatar`. Shell in: `docker compose exec avatar bash`.
+For wav2lipLS use `--profile wav2lipls` and substitute `avatar` for `flashhead`. For example, run `docker compose --profile wav2lipls logs -f avatar`.
 
 ## Services & ports (defaults)
 
 | Service | Port | GPU | Talks to |
 |---|---|---|---|
-| `cored` | 8050 http / 8455 tls | — | avatar, turn, host TTS/LLM/ASR |
+| `cored` | 8050 http / 8455 tls | — | avatar worker, turn, EdgeTTS, external LLM/ASR |
+| `flashhead` (default) | 9421 | CDI `FLASHHEAD_GPU` | — |
+| `tts-edge` | 8091 | CPU | Microsoft Edge online voices |
 | `avatar` (wav2lipLS) | 9420 | CDI `AVATAR_GPU` (→ `cuda:0` in-container) | — |
 | `turn` (detector) | 9416 | CPU | — |
 
-Host-native (not containerized) **in this dev stack**: TTS `:8091`, ollama
-`:11434`, ASR `:9402`, Postgres `:5432`.
+The dev defaults point to external Ollama at `127.0.0.1:11434` and ASR at `127.0.0.1:9402`. The turn detector does not provide ASR.
 
-## Production stack (`docker-compose.prod.yml`)
+## Production stack (`docker-compose.full.yml`)
 
-The dev stack above containerizes only the parts you iterate on. A second,
-fully-containerized compose file mirrors what production actually runs —
-**MuseTalk 1.5** (not FlashHead), a two-worker pool, and containerized ASR + TTS:
+Read the [deployment guide](../../docs/guide/deploy.md) before starting. Copy `.env.prod.example` to `.env.prod`, replace the example paths and configure the required credentials, including `POSTGRES_PASSWORD` and `QWEN_RT_KEY`. Supply real TLS files. The production defaults are `tls/server.fullchain.crt` and `tls/server.key`.
+
+With PostgreSQL and pgvector already running on the host, start one MuseTalk worker and its supporting services. Full Compose builds the local DSN from `POSTGRES_*`. Changing `PL_DB_DSN` alone has no effect. The optional `db` profile can start a dedicated PostgreSQL instance.
 
 ```bash
-cp .env.prod.example .env.prod          # fill in QWEN_RT_KEY + PL_DB_DSN
-docker compose --env-file .env.prod -f docker-compose.prod.yml up -d
+docker compose --env-file .env.prod -f docker-compose.full.yml up -d --build cored musetalk asr tts-edge
+docker compose --env-file .env.prod -f docker-compose.full.yml logs cored
 ```
 
 | Service | Port | GPU | Notes |
 |---|---|---|---|
-| `cored` | 8020 http / 8443 visitor tls / 9443 admin tls | — | `--worker` takes BOTH musetalk addrs |
-| `musetalk` | 9414 | `MUSETALK_GPU` (1) | one session per worker |
-| `musetalk2` | 9417 | `MUSETALK_GPU` (1) | same image+avatar, port differs |
-| `asr` | 9402 grpc / 9404 http | `ASR_GPU` (1) | SenseVoice + fsmn-VAD |
-| `tts` | 8091 | `TTS_GPU` (0) | vllm-omni, built from ITS OWN upstream `docker/Dockerfile.cuda` |
+| `cored` | 8020 HTTP / 8443 visitor HTTPS / 9443 admin HTTPS | — | Dynamic worker pool |
+| `musetalk` | 9414 | `MUSETALK_GPU` (1) | One session per worker |
+| `musetalk2` | 9417 | `MUSETALK_GPU` (1) | Second worker, omitted from the command above |
+| `asr` | 9402 gRPC / 9404 HTTP | `ASR_GPU` (1) | SenseVoice + FSMN-VAD |
+| `tts-edge` | 8091 | CPU | Default speech provider |
+| `tts` | 8091 | `TTS_GPU` (0) | Optional Qwen3-TTS |
 
-Still host-native: ollama `:11434`, Postgres `:5432`.
+On a fresh database the initial admin password appears once in the log. Change it immediately and protect the admin listener and logs.
 
-Things worth knowing before you touch it:
+- cored discovers workers through `--worker-pool`. Each video session needs a free worker. Audio-only channels do not reserve worker slots.
+- MuseTalk needs the engine repo, weights and baked avatar available at the same absolute paths on the host and inside the worker.
+- Full Compose mounts `MODELSCOPE_CACHE` at `/root/.cache/modelscope`. Pre-provision SenseVoiceSmall and FSMN-VAD under `hub/models/iic/` or `models/iic/`. With cloud VAD, the microphone path still needs the ASR worker for Opus decoding. `ASR_EXTRA_ARGS=--decode-only` skips the models and disables transcription.
+- EdgeTTS runs on `8091`. Stop it or change ports before starting the optional `qwen-tts` service `tts`.
 
-- **The pool size IS the concurrency quota.** cored dispatches a new session to
-  whichever worker is free and returns 503「数字人正忙」when both are busy; the
-  console enforces `∑(enabled channel max_concurrent) ≤ pool size`. Adding a
-  worker raises the quota — but a third does not fit on GPU1 (~7.7GB each,
-  ~15.3/24GB used) and GPU0 is TTS territory.
-- **ASR cannot be switched off in cloud-brain mode.** With `brain=qwen` +
-  cloud VAD the SenseVoice model never runs, but the worker is still the only
-  Opus→PCM decoder in the stack (`internal/session/cloudvad.go`).
-- **ASR model paths are hardcoded** in `workers/asr/server.py` to
-  `/root/.cache/modelscope/hub/models/iic/...`, so `MODELSCOPE_CACHE` must mount
-  at exactly that in-container path, and the weights must be pre-provisioned
-  (the worker runs with `disable_update=True` and never downloads).
-- **TTS is not dead weight in cloud-brain mode** — the console voice list,
-  voice-clone upload/preview and every local-brain session still need it, and a
-  cold start costs minutes. Prefer leaving it up.
-- MuseTalk needs three read-only mounts at **identical host/container paths**
-  (repo, weights, baked avatar dir) because they are passed as CLI args;
-  `musetalk_server.py` hard-fails if any is missing.
+## Optional hardening
 
+These controls are opt-in. Recreate the affected services after changes. See [SECURITY.md](../../SECURITY.md) for the full scope and limitations.
+
+- Set `MYNAH_WORKER_BIND=127.0.0.1` in `.env` or `.env.prod` on one host. Unset or empty keeps inference gRPC listeners on `[::]` and EdgeTTS on `0.0.0.0`. For remote workers, use a private IP and a firewall. cored's listeners and dial addresses are unchanged.
+- Add `- --require-session-token` to the existing `cored.command` list after updating clients. It defaults to off. Return the offer's `session_token` with `sessionid` on visitor controls, including live VRM. Keep it in memory and out of logs and URLs. Channel admission tokens serve a separate purpose.
+- Set `MYNAH_MUSETALK_BAKE_ROOT` in `.env.prod` to an existing trusted absolute directory, usually `AVATAR_BAKES_DIR`. All MuseTalk avatars, including the startup avatar, must be below it. Use the same root for cored, workers and bake jobs. Keep scratch separate. Empty or unset retains unrestricted paths.
 
 ## Notes
 

@@ -4,107 +4,119 @@ title: Quickstart
 
 # Quickstart
 
-Three ways in, pick by what you have. All of them end at the same place: a browser page where you talk to a digital human, and an admin console where you manage it.
+Choose what you want to see in the browser. Only the 2D visitor needs a server-side avatar worker.
 
-<img src="/screens/visitor.jpg" alt="Visitor page: a published channel with the avatar talking" style="border:1px solid #e5e7eb;border-radius:8px">
+| Mode | Avatar worker | PostgreSQL | First check |
+|---|---|---|---|
+| [2D visitor](#visitor) · `web/user` | Local or remote | Optional for direct sessions | Watch the avatar read your text |
+| [Browser-only VRM preview](#preview) · `web/vrm-demo` | None | None | Watch Pip react to test sounds |
+| [Live VRM channel](#live) · `web/vrm-demo` | None | Required | Hear a published `audio_only` channel speak |
 
-
-| You have | Path | Time |
-|---|---|---|
-| Nothing but a laptop | [No GPU: cloud inference](#path-c-no-gpu) | 15 min |
-| A Linux box with an NVIDIA GPU (6 GB+) and Docker | [Docker Compose](#path-b-docker-compose-with-a-gpu) | 20–30 min |
-| An AutoDL / UCloud GPU instance | [Cloud image](./cloud-images) | 5 min once the image is published |
-
-Day one costs nothing: the default voice is **EdgeTTS** (free, CPU only, needs outbound internet). Upgrade to Qwen3-TTS or a cloud key later from the console, no restart. See [TTS tiers](./tts).
-
-## What runs where
-
-```
-browser ──WebRTC──▶ cored (Go, realtime core + admin console)
-                      ├─ avatar worker   (GPU: wav2lipLS / FlashHead / MuseTalk)  ← can be remote
-                      ├─ ASR worker      (SenseVoice, ~1.4 GB VRAM)              ← can be remote
-                      ├─ TTS             (EdgeTTS default · Qwen3-TTS · cloud)   ← HTTP, anywhere
-                      ├─ LLM             (ollama · vLLM · any OpenAI-compatible)  ← HTTP, anywhere
-                      └─ Postgres        (console, knowledge base, channels)
-```
-
-Only the avatar worker truly wants a GPU. Everything else is an HTTP endpoint you can point anywhere.
-
-## Path B: Docker Compose with a GPU
-
-Prerequisites: Docker 25+ with Compose v2, NVIDIA driver, `nvidia-container-toolkit` with CDI enabled:
+Start each section at the repository root.
 
 ```bash
-sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
-docker run --rm --device nvidia.com/gpu=0 ubuntu:22.04 nvidia-smi -L   # should list one GPU
+git clone https://github.com/honwee/mynah.git
+cd mynah
 ```
 
-### 1. Clone and configure
+## 2D visitor {#visitor}
 
-```bash
-git clone https://github.com/honwee/mynah.git && cd mynah/deploy/compose
-cp .env.example .env
-$EDITOR .env        # set PL_MODELS_DIR (where models live), AVATAR_GPU, ports
-```
+The dev stack runs cored, the Smart Turn detector and EdgeTTS (CPU, outbound internet required). You supply a local or remote avatar worker. The direct visitor page uses `/offer`. **Dev Compose starts no database or admin console.** For published video channels and the console, see [Deploy](./deploy).
 
-Paths in `.env` are deliberately **not** defaulted. If you forget one, `docker compose up` stops and names it instead of silently creating empty directories.
-
-### 2. Provision models
-
-The setup wizard detects what is missing and installs it with mirror-aware downloads (China-friendly by default, set `HF_ENDPOINT=https://huggingface.co` elsewhere):
-
-```bash
-python3 ../setup/helper.py          # → http://127.0.0.1:9500, click Install on each component
-```
-
-For the lightest engine, follow the [wav2lipLS setup and launch instructions](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile)
-in place of steps 2 and 3. The default command below starts FlashHead.
-
-### 3. Start
-
-```bash
-docker compose up -d --build
-docker compose logs -f cored         # wait for "worker healthy"
-```
-
-Open `https://<host>:8455/` (dev stack) and click **开始对话 / Start**. The microphone needs a secure origin, so the page is HTTPS with a self-signed certificate on first run; accept the warning or drop a real certificate into `tls/` (see [Deploy](./deploy)).
-
-### 4. Log in to the console
-
-The console lives on the admin port (`https://<host>:9443/` on the production stack). The first admin password is printed **once** in the cored log:
-
-```bash
-docker compose logs cored | grep "initial admin"
-```
-
-You are forced to change it on first login.
-
-<img src="/screens/login.png" alt="Console login" style="border:1px solid #e5e7eb;border-radius:8px">
-
-
-## Path C: no GPU
-
-Run `cored` and the console on any machine and point the heavy parts elsewhere:
-
-| Component | Where it can live | Setting |
-|---|---|---|
-| Avatar worker | a GPU box you rent by the hour, or a friend's | `AVATAR_ADDR=host:port` |
-| LLM | any OpenAI-compatible API | `LLM_URL`, `LLM_MODEL`, `LLM_KEY` |
-| TTS | EdgeTTS (free) or any `/v1/audio/speech` server | `TTS_URL`, `VOICE` |
-| ASR | remote SenseVoice worker, or the Qwen realtime brain which does ASR in the cloud | `ASR_ADDR` or console → 对话大脑 |
-
-The avatar worker is the one piece that must run on a GPU somewhere, because it is the thing that draws the mouth. The cheapest way to get one is an AutoDL / UCloud instance running the [cloud image](./cloud-images); copy its `host:port` into `AVATAR_ADDR`.
+Use a Linux host with Bash, Git, Docker 25+, Compose v2 and OpenSSL 1.1.1+. From a fresh checkout, prepare the dev certificate **on the host** before starting cored.
 
 ```bash
 cd deploy/compose
-cp .env.example .env
-# AVATAR_ADDR=1.2.3.4:9420  LLM_URL=https://api.example.com/v1  LLM_KEY=sk-...  TTS_URL=http://127.0.0.1:8091
-docker compose up -d --no-deps cored tts-edge
+test -f .env || cp .env.example .env
+bash init-dev-tls.sh
 ```
 
-## Next
+The script creates `tls/cored.crt` and `tls/cored.key` at the repository root. cored mounts that directory read-only. Reruns reuse a valid local pair and refuse incomplete or invalid files. For a real hostname, supply a matching certificate as described in [TLS](./deploy#tls).
 
-- [Hardware & engines](./hardware): which GPU runs which engine, with measured VRAM.
-- [Console tour](./console): what each page does.
-- [Publish a channel](./channels): turn your configuration into a link you can send.
-- [Embed](./embed): put the avatar inside your own page in 20 lines.
+Edit `.env`, keep the required paths populated and choose **one** worker option below. For a single host, set `MYNAH_WORKER_BIND=127.0.0.1` to keep inference ports private.
+
+### Local GPU {#path-b-docker-compose-with-a-gpu}
+
+Install the NVIDIA driver and NVIDIA Container Toolkit with CDI. For GPU 0, check that Docker lists the device.
+
+```bash
+sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml
+docker run --rm --device nvidia.com/gpu=0 ubuntu:22.04 nvidia-smi -L
+```
+
+For **FlashHead**, set `FLASHHEAD_GPU=0`, `AVATAR_ADDR=127.0.0.1:9421` and a writable absolute `FLASHHEAD_DIR`. The script downloads the engine and weights. The portrait is bundled.
+
+```bash
+bash setup-flashhead.sh --compose
+docker compose up -d --build cored flashhead
+```
+
+For **wav2lipLS** on a smaller GPU, use `AVATAR_GPU=0`, `AVATAR_ADDR=127.0.0.1:9420`, `FACE_SIZE=256` and an absolute `PL_MODELS_DIR`. Supply a trusted [baked avatar](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md#alternative-avatar-engine-wav2lipls-opt-in-profile) or set `DEFAULT_AVATAR_URL`. Run these commands instead of the FlashHead commands. Setup starts the worker.
+
+```bash
+bash ../setup/wav2lipls.sh --compose
+docker compose up -d --build cored
+```
+
+With `--compose`, nonempty shell settings override the last matching assignment in `deploy/compose/.env`. Use literal absolute paths. The installers never execute the file. Without the flag, wav2lipLS uses shell settings and checkout-local defaults. FlashHead provisioning still reads `FLASHHEAD_DIR` from `.env`.
+
+### Remote worker {#path-c-no-gpu}
+
+Set `AVATAR_ADDR` to a running worker's private `host:port`. Skip local GPU setup and downloads. Start cored and its dependencies only.
+
+```bash
+docker compose up -d --build cored
+```
+
+### Test the visitor
+
+Run `docker compose logs -f cored`. Wait for `worker <address> healthy` and `cored listening`. Open [dev HTTPS](https://localhost:8455/) (self-signed) or [HTTP on loopback](http://127.0.0.1:8050/).
+
+1. Switch off **语音对话** (microphone) and click **开始连接** (connect).
+2. When the session ID appears, select **Echo 复读**, enter a sentence and click **发送** (send). Expect speech and lip-synced video. Echo needs TTS only in addition to the avatar worker.
+3. For **Chat LLM**, configure `LLM_URL`, `LLM_MODEL` and optionally `LLM_KEY`. For microphone chat, also run an ASR worker at `ASR_ADDR` (default `127.0.0.1:9402`) and allow microphone access on a secure origin. Recreate cored after changing `.env`.
+
+The optional `python3 ../setup/helper.py` wizard at `http://127.0.0.1:9500/` handles LLM, TTS and avatar setup. It does **not** provision ASR or initialize TLS. Its local TTS installer runs Qwen3-TTS, which shares the default port with EdgeTTS. See the [Compose guide](https://github.com/honwee/mynah/blob/main/deploy/compose/README.md) for details.
+
+## Browser-only VRM preview {#preview}
+
+Use Python 3 and a WebGL 2 browser with access to jsDelivr. No cored session, model download or server GPU is needed.
+
+```bash
+python3 -m http.server 8000 --bind 127.0.0.1 --directory web/vrm-demo
+```
+
+Open [the local lab](http://127.0.0.1:8000/) in Chrome or Edge and click **Play demo**. Pip's mouth should cycle through five vowel shapes and close between pulses. **Stop** silences playback. **Load model** lets you try your own self-contained VRM file. Local microphone input drives the meter and mouth in the browser.
+
+## Live VRM channel {#live}
+
+Use the same browser with Go 1.26, a running [TTS service](./tts) and a dedicated PostgreSQL database with pgvector. Set `DATABASE_URL` to its DSN. Use a separate database from any active cored instance because startup clears channel session records.
+
+If you need a speech service, you can start EdgeTTS alone on a Linux host with Docker Compose v2 and outbound internet.
+
+```bash
+(cd deploy/compose && MYNAH_WORKER_BIND=127.0.0.1 docker compose --env-file .env.example up -d --build tts-edge)
+```
+
+Start cored with an unused dynamic pool range. This allows an empty pool at startup. A fixed `--worker` would wait for an avatar worker. The example assumes EdgeTTS on port 8091.
+
+```bash
+go run ./cmd/cored --listen 127.0.0.1:8020 --db "${DATABASE_URL:?set DATABASE_URL}" \
+  --worker-pool 127.0.0.1:9414-9419 --web web/vrm-demo \
+  --tts http://127.0.0.1:8091 --voice en-US-AriaNeural \
+  --stun= --ice-tcp 127.0.0.1:8444
+```
+
+In a second terminal, use the [admin API](/api/admin-api) on `127.0.0.1:9080`. On first boot, sign in as `admin` with the one-time password from cored's log and change it via `POST /api/v1/auth/password`. Set `ADMIN_TOKEN` to `data.token` from `POST /api/v1/auth/login`. This command publishes a public test channel on loopback.
+
+```bash
+curl -fsS http://127.0.0.1:9080/api/v1/channels \
+  -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"name":"Avatar lab","slug":"avatar-lab","audio_only":true,"max_concurrent":1,"greeting":"Welcome"}'
+```
+
+Open [the live lab](http://127.0.0.1:8020/?slug=avatar-lab) and click **Connect**. Expect a greeting, one incoming WebRTC audio track and browser-rendered mouth motion. **Speak** reads typed text via TTS. **Interrupt** stops it. This page sends no microphone or video and needs no LLM or ASR for this test.
+
+`audio_only` is set at channel creation. Ordinary video channels and raw `/offer` still need an avatar worker. Use `/?slug=…` for the lab. If a channel requires a visitor token, append `&k=VISITOR_TOKEN`. Keep admin credentials out of visitor URLs.
+
+See [Deploy](./deploy) for production TLS, worker access, session tokens and MuseTalk bake directories.

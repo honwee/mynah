@@ -4,7 +4,7 @@
 # FlashHead's engine code + weights are intentionally NOT vendored into this repo:
 # the model is the separate Apache-2.0 SoulX-FlashHead project and its weights
 # (several GB) live on HuggingFace. This script fetches them into $FLASHHEAD_DIR
-# so `docker compose --profile flashhead up` then works with zero further steps.
+# for the default FlashHead service in the dev Compose stack.
 #
 # Turnkey by design:
 #   - Host needs only `git` + `docker`. NO Python / huggingface-cli / GPU on the
@@ -12,26 +12,19 @@
 #   - Weights are public (Apache-2.0) — no HuggingFace token required.
 #   - Idempotent + resumable: safe to re-run; finished files are skipped.
 #
-# Usage:   bash deploy/compose/setup-flashhead.sh
+# Usage:   bash deploy/compose/setup-flashhead.sh [--compose]
 #          (override target dir with FLASHHEAD_DIR=/path bash ...; it also reads
 #           FLASHHEAD_DIR from a sibling .env if present.)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Resolve FLASHHEAD_DIR: explicit env > .env file > checkout-local default.
-if [ -z "${FLASHHEAD_DIR:-}" ] && [ -f "$SCRIPT_DIR/.env" ]; then
-  # Read assignments as data, last one wins. Inside quotes even " #" is literal.
-  while IFS= read -r line || [[ -n $line ]]; do
-    [[ $line =~ ^[[:space:]]*FLASHHEAD_DIR[[:space:]]*= ]] || continue
-    value="${line#*=}"
-    if [[ $value =~ ^[[:space:]]*\"([^\"]*)\"([[:space:]]+#.*)?[[:space:]]*$ ||
-          $value =~ ^[[:space:]]*\'([^\']*)\'([[:space:]]+#.*)?[[:space:]]*$ ]]; then
-      FLASHHEAD_DIR="${BASH_REMATCH[1]}"
-    else
-      FLASHHEAD_DIR="$(sed -E 's/[[:space:]]+#.*//; s/^[[:space:]]+|[[:space:]]+$//g' <<< "$value")"
-    fi
-  done < "$SCRIPT_DIR/.env"
+source "$SCRIPT_DIR/model-env.sh"
+if (( $# )); then
+  load_compose_model_env "$SCRIPT_DIR" flashhead "$@"
+else
+  # Standalone provisioning has always honored this one key from .env.
+  read_model_env "$SCRIPT_DIR/.env" FLASHHEAD_DIR
 fi
 # Where to clone. Under this checkout by default so a fresh box needs no
 # pre-provisioned data disk; set FLASHHEAD_DIR (same value the compose stack
@@ -83,5 +76,6 @@ PY
 
 echo ""
 echo "==> FlashHead ready at $FLASHHEAD_DIR"
-echo "    FlashHead is the DEFAULT avatar engine — just start the stack:"
+echo "    From deploy/compose with .env configured, initialize dev TLS and start:"
+echo "    bash init-dev-tls.sh"
 echo "    docker compose up -d --build cored flashhead turn"
