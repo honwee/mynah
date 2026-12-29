@@ -74,7 +74,20 @@ func serveJSON(t *testing.T, handler http.HandlerFunc, req *http.Request, status
 	return resp.Data
 }
 
+type uploadClip struct {
+	filename, data string
+}
+
 func uploadRequest(t *testing.T, name, consent string, clips ...string) *http.Request {
+	t.Helper()
+	named := make([]uploadClip, len(clips))
+	for i, clip := range clips {
+		named[i] = uploadClip{"clip.ogg", clip}
+	}
+	return namedUploadRequest(t, name, consent, named...)
+}
+
+func namedUploadRequest(t *testing.T, name, consent string, clips ...uploadClip) *http.Request {
 	t.Helper()
 	var b bytes.Buffer
 	m := multipart.NewWriter(&b)
@@ -91,11 +104,11 @@ func uploadRequest(t *testing.T, name, consent string, clips ...string) *http.Re
 	writeField("speaker_description", " calm ")
 	writeField("extra", "ignored")
 	for _, clip := range clips {
-		part, err := m.CreateFormFile("audio_sample", "clip.ogg")
+		part, err := m.CreateFormFile("audio_sample", clip.filename)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if _, err := io.WriteString(part, clip); err != nil {
+		if _, err := io.WriteString(part, clip.data); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -128,18 +141,57 @@ func TestUploadValidation(t *testing.T) {
 	}
 }
 
+func checkForwardedClip(t *testing.T, r *http.Request, want uploadClip) {
+	t.Helper()
+	file, header, err := r.FormFile("audio_sample")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	if n := len(r.MultipartForm.File["audio_sample"]) + len(r.MultipartForm.Value["audio_sample"]); n != 1 {
+		t.Fatalf("forwarded %d audio_sample parts, want 1", n)
+	}
+	data, err := io.ReadAll(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if header.Filename != want.filename || string(data) != want.data {
+		t.Fatalf("forwarded audio = %q %q, want %q %q", header.Filename, data, want.filename, want.data)
+	}
+}
+
+func TestUploadFallbackUsesFirstNonEmptyClip(t *testing.T) {
+	empty := uploadClip{"empty.wav", ""}
+	ogg := uploadClip{"recording.ogg", "OggS\x00\xff"}
+	mp3 := uploadClip{"other.mp3", "ID3\x01"}
+	flac := uploadClip{"first.flac", "fLaC\x00"}
+	for _, tc := range []struct {
+		label string
+		clips []uploadClip
+		want  uploadClip
+	}{
+		{"empty first", []uploadClip{empty, ogg}, ogg},
+		{"empty first with multiple clips", []uploadClip{empty, ogg, mp3}, ogg},
+		{"empty last", []uploadClip{flac, empty}, flac},
+	} {
+		t.Run(tc.label, func(t *testing.T) {
+			check := func(r *http.Request) { checkForwardedClip(t, r, tc.want) }
+			e := testExtension(t, ttsReply{"POST /v1/audio/voices", "application/json", `{"success":true}`, check})
+			req := namedUploadRequest(t, "demo", "yes", tc.clips...)
+			serveJSON(t, e.upload(testBase), req, http.StatusOK)
+		})
+	}
+}
+
+func TestUploadAllClipsEmpty(t *testing.T) {
+	req := namedUploadRequest(t, "demo", "yes", uploadClip{"empty.wav", ""}, uploadClip{"empty.ogg", ""})
+	serveJSON(t, testExtension(t).upload(testBase), req, http.StatusBadRequest)
+}
+
 func TestUploadForwardsValidatedFields(t *testing.T) {
 	const clip = "\x00\xffsample"
 	check := func(r *http.Request) {
-		file, header, err := r.FormFile("audio_sample")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer file.Close()
-		data, err := io.ReadAll(file)
-		if err != nil || string(data) != clip || header.Filename != "clip.ogg" {
-			t.Fatalf("forwarded audio = %q %q, err = %v", header.Filename, data, err)
-		}
+		checkForwardedClip(t, r, uploadClip{"clip.ogg", clip})
 		for key, want := range map[string]string{
 			"name": "demo-1", "consent": "yes", "ref_text": "hello", "speaker_description": "calm", "extra": "",
 		} {
