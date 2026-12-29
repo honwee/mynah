@@ -36,6 +36,10 @@ done
 case "$LLM_MODE" in firstrun|bundled|none) ;; *) echo "--llm must be firstrun|bundled|none"; exit 2;; esac
 
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source-path=SCRIPTDIR source=verify-downloads.sh
+. "$SRC/deploy/cloud/verify-downloads.sh"
+validate_download_pins
+
 MYNAH_VERSION="${MYNAH_VERSION:-v0.1.0}"
 # "_" stands for a direct attempt; order = preference.
 GH_PROXY="${GH_PROXY-https://gh-proxy.com/ https://ghfast.top/ https://ghproxy.net/ _}"
@@ -54,19 +58,6 @@ DATA="$PREFIX/data"
 log(){ printf '\n[bootstrap %s] %s\n' "$(date +%H:%M:%S)" "$*"; }
 die(){ echo "[bootstrap] ERROR: $*" >&2; exit 1; }
 
-# GitHub downloads: try each proxy prefix in GH_PROXY (space-separated, "" =
-# direct), abandoning any source that stalls under 50 KB/s for 30 s. Measured
-# from a China host 2026-10: gh-proxy.com ~2 MB/s, ghfast.top stalls after
-# its redirect, direct github.com 0 B/s.
-gh_fetch(){ # url dest
-  local url="$1" dest="$2" tmp="$2.part" pfx
-  for pfx in $GH_PROXY ""; do
-    [ "$pfx" = _ ] && pfx=""
-    curl -fL --retry 1 -C - --connect-timeout 15 --speed-limit 51200 --speed-time 30 -o "$tmp" "${pfx}${url}" && { mv "$tmp" "$dest"; return 0; }
-    echo "  (source ${pfx:-direct} failed, trying the next)"
-  done
-  return 1
-}
 gh_clone(){ # repo_url dest
   [ -d "$2/.git" ] && return 0
   local pfx
@@ -81,6 +72,7 @@ gh_clone(){ # repo_url dest
 command -v nvidia-smi >/dev/null || die "nvidia-smi not found — this must run on a GPU instance"
 mkdir -p "$PREFIX/bin" "$PREFIX/logs" "$PREFIX/run" "$PREFIX/tls" "$PREFIX/presets" "$DATA"/{cache,tmp,modelscope}
 # AutoDL academic acceleration for GitHub/HF if present (harmless elsewhere).
+# shellcheck source=/dev/null disable=SC2015
 [ -f /etc/network_turbo ] && { set +u; . /etc/network_turbo; set -u; } || true
 
 log "1/9 system packages"
@@ -98,21 +90,14 @@ mkdir -p /opt/mynah && chmod 755 /opt/mynah
 
 log "2/9 source tree + cored $MYNAH_VERSION"
 [ "$SRC" = "$PREFIX/src" ] || ln -sfn "$SRC" "$PREFIX/src"
-if [ -n "${MYNAH_CORED_BIN:-}" ]; then
-  install -m 755 "$MYNAH_CORED_BIN" "$PREFIX/bin/cored"
-elif [ ! -x "$PREFIX/bin/cored" ]; then
-  gh_fetch "https://github.com/honwee/mynah/releases/download/$MYNAH_VERSION/cored-linux-amd64" "$PREFIX/bin/cored" \
-    || { command -v go >/dev/null && (cd "$SRC" && go build -o "$PREFIX/bin/cored" ./cmd/cored); } \
-    || die "could not download cored $MYNAH_VERSION and no Go toolchain to build it"
-  chmod +x "$PREFIX/bin/cored"
-fi
+start_downloads
+install_cored
 # (capture, don't pipe into grep -q: with pipefail an early-closing grep turns
 # cored's SIGPIPE exit into a spurious failure)
 cored_help="$("$PREFIX/bin/cored" -h 2>&1 || true)"
 case "$cored_help" in *-ice-tcp*) ;; *) die "$PREFIX/bin/cored is older than the cloud recipe needs (no --ice-tcp); set MYNAH_VERSION or MYNAH_CORED_BIN";; esac
 if [ ! -f "$PREFIX/presets/idle_luna__builtin_d9.h264f" ]; then
-  gh_fetch "https://github.com/honwee/mynah/releases/download/$MYNAH_VERSION/mynah-presets-$MYNAH_VERSION.tar.gz" /tmp/mynah-presets.tgz
-  tar xzf /tmp/mynah-presets.tgz -C "$PREFIX/presets" && rm -f /tmp/mynah-presets.tgz
+  install_presets
 fi
 
 log "3/9 conda"
@@ -121,9 +106,9 @@ for c in "$CONDA_ROOT" "$HOME/miniconda3" /root/miniconda3 /opt/conda /opt/minic
 if [ -z "$CONDA_ROOT" ] && command -v conda >/dev/null; then CONDA_ROOT="$(conda info --base)"; fi
 if [ -z "$CONDA_ROOT" ]; then
   CONDA_ROOT="$HOME/miniconda3"
-  curl -fL --retry 3 -o /tmp/mc.sh https://mirrors.tuna.tsinghua.edu.cn/anaconda/miniconda/Miniconda3-py310_24.9.2-0-Linux-x86_64.sh
-  bash /tmp/mc.sh -b -p "$CONDA_ROOT" && rm -f /tmp/mc.sh
+  install_miniconda
 fi
+# shellcheck source=/dev/null
 . "$CONDA_ROOT/etc/profile.d/conda.sh"
 conda config --set always_yes true --set auto_activate_base false >/dev/null 2>&1 || true
 
@@ -205,8 +190,7 @@ LLM_DIR="${MYNAH_LLM_DIR:-$DATA/llm}"
 if [ -d /root/autodl-tmp ] && [ -z "${MYNAH_LLM_DIR:-}" ]; then LLM_DIR=/root/autodl-tmp/mynah-llm; fi
 if [ "$LLM_MODE" != none ]; then
   if [ ! -x "$PREFIX/ollama/bin/ollama" ]; then
-    gh_fetch "https://github.com/ollama/ollama/releases/download/$OLLAMA_VERSION/ollama-linux-amd64.tar.zst" /tmp/ollama.tar.zst
-    mkdir -p "$PREFIX/ollama" && tar --use-compress-program=unzstd -xf /tmp/ollama.tar.zst -C "$PREFIX/ollama" && rm -f /tmp/ollama.tar.zst
+    install_ollama
   fi
   mkdir -p "$LLM_DIR"
 fi

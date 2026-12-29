@@ -66,9 +66,53 @@ session you are already in) and click **保存镜像** (AutoDL) / **制作镜像
 Publish with the text in `autodl.md` / `ucloud.md`.
 
 Knobs: `MYNAH_VERSION` (release to fetch cored + presets from), `MYNAH_CORED_BIN`
-(use a local build), `GH_PROXY` (GitHub download prefix, default ghfast.top; empty
-= direct), `HF_ENDPOINT`, `PIP_INDEX_URL`, `TORCH_INDEX_URL`,
+(use a local build), `GH_PROXY` (ordered GitHub proxy prefixes, empty for
+direct downloads), `HF_ENDPOINT`, `PIP_INDEX_URL`, `TORCH_INDEX_URL`,
 `MYNAH_SEED_FH_MODELS` / `MYNAH_SEED_MODELSCOPE` (reuse weights already on disk).
+
+### Optional SHA-256 verification
+
+Set any of these environment variables before running `bootstrap.sh`. An unset
+or empty variable skips verification for that artifact.
+
+| Variable | Bytes to hash |
+|---|---|
+| `MYNAH_CORED_SHA256` | `cored-linux-amd64` for `MYNAH_VERSION`, or your `MYNAH_CORED_BIN` binary |
+| `MYNAH_PRESETS_SHA256` | `mynah-presets-<version>.tar.gz` for `MYNAH_VERSION` |
+| `MYNAH_MINICONDA_SHA256` | `Miniconda3-py310_24.9.2-0-Linux-x86_64.sh` |
+| `MYNAH_OLLAMA_SHA256` | `ollama-linux-amd64.tar.zst` for `OLLAMA_VERSION` |
+
+Get each digest through a trusted channel independent of the download mirror.
+Use a verified upstream checksum or run `sha256sum` on a known-good copy of
+the exact file and take the first field. Mynah does not publish a signed
+checksum manifest. A matching digest verifies file integrity against your
+pin without authenticating the publisher.
+
+For example, with trusted release digests in `CORED_DIGEST` and `PRESETS_DIGEST`,
+use `:?` to stop the shell if either value is missing or empty.
+
+```bash
+MYNAH_CORED_SHA256="${CORED_DIGEST:?}" \
+MYNAH_PRESETS_SHA256="${PRESETS_DIGEST:?}" \
+  bash ~/mynah/src/deploy/cloud/bootstrap.sh
+```
+
+Before any downloads, bootstrap checks that each supplied pin contains exactly
+64 hexadecimal characters (either case). Bootstrap uses Linux `sha256sum`
+to verify each pinned download before installation, execution or extraction.
+On a mismatch it discards the file and stops. All four downloads use a private
+staging directory under `<prefix>/bin`. Retries can resume a transfer across
+proxies within a run. Bootstrap removes partial downloads on exit.
+
+A cored pin also applies when reusing `<prefix>/bin/cored` or supplying
+`MYNAH_CORED_BIN`. Bootstrap removes a cached binary on a digest mismatch
+and leaves your `MYNAH_CORED_BIN` source file intact. Pinning cored disables
+the Go build fallback, even if every download attempt fails.
+
+The other pins only cover new downloads. Bootstrap skips already extracted
+presets, an existing conda installation and an installed Ollama runtime.
+These pins also leave the FlashHead source clone, model downloads (including
+the first-run LLM) and pip/conda dependencies unchecked.
 
 ## What `mynahctl start` does
 

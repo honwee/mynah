@@ -24,6 +24,17 @@ cored has **two HTTP surfaces** with different trust levels:
 
 Hardening notes:
 
+- **Pin cloud bootstrap downloads.** Bootstrap runs as root. Set the
+  [optional SHA-256 pins](deploy/cloud/README.md#optional-sha-256-verification)
+  `MYNAH_CORED_SHA256`, `MYNAH_PRESETS_SHA256`, `MYNAH_MINICONDA_SHA256`
+  and `MYNAH_OLLAMA_SHA256` from a trusted source independent of the mirror.
+  Mynah does not publish a signed checksum manifest. A pin checks file
+  integrity but does not authenticate the publisher.
+  - Malformed pins stop bootstrap before downloads. A mismatch stops it
+    before the affected file is installed, extracted or run. Pinning cored
+    also covers cached and local binaries and disables the Go build fallback.
+  - The FlashHead source clone, model downloads, pip/conda dependencies and
+    already extracted presets, Miniconda and Ollama remain outside these checks.
 - **Enable `--require-session-token` on cored** after updating your clients.
   It defaults to off for compatibility. Session IDs are sequential and easy to
   guess. With the flag off, anyone who can reach the visitor API and knows a
