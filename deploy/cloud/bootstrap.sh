@@ -136,14 +136,21 @@ fi
 setfacl -R -b /opt/mynah 2>/dev/null || true
 chmod -R o+rX "$PG_PREFIX" 2>/dev/null || true
 su -s /bin/bash mynah -c "$PG_PREFIX/bin/initdb --version" >/dev/null 2>&1 || die "user mynah cannot run $PG_PREFIX/bin/initdb — check permissions/ACLs under /opt/mynah"
-PG_PASS_FILE="$PREFIX/.pgpass"
-if [ ! -f "$PG_PASS_FILE" ]; then (umask 077; openssl rand -hex 12 > "$PG_PASS_FILE"); fi
-if [ ! -f "$PG_DATA/PG_VERSION" ]; then
-  mkdir -p "$PG_DATA" && chown mynah:mynah "$PG_DATA" && chmod 700 "$PG_DATA"
-  cp "$PG_PASS_FILE" /tmp/.mynah-pgpw && chown mynah /tmp/.mynah-pgpw
-  su -s /bin/bash mynah -c "$PG_PREFIX/bin/initdb -D $PG_DATA -U mynah --auth=scram-sha-256 --pwfile=/tmp/.mynah-pgpw -E UTF8 >/dev/null"
-  rm -f /tmp/.mynah-pgpw
-fi
+# shellcheck source-path=SCRIPTDIR source=mynahctl
+. "$SRC/deploy/cloud/mynahctl"
+(
+  flock -x 9
+  if [[ -e $PREFIX/.pg-init-pending || -L $PREFIX/.pg-init-pending ]]; then
+    log "PostgreSQL initialization pending, leaving it to mynahctl start"
+  elif [[ -s $PG_DATA/PG_VERSION && -s $PREFIX/.pgpass ]]; then
+    : # Existing installation.
+  elif [[ -e $PREFIX/env || -e $PG_DATA || -L $PG_DATA || -e $PREFIX/.pgpass || -L $PREFIX/.pgpass ]]; then
+    die "incomplete PostgreSQL installation, inspect $PG_DATA and $PREFIX/.pgpass"
+  else
+    pg_password || die "PostgreSQL password generation failed"
+    pg_initdb || die "initdb failed"
+  fi
+) 9<"$PREFIX"
 
 log "6/9 FlashHead repo + Lite weights (~8.4 GB)"
 gh_clone https://github.com/Soul-AILab/SoulX-FlashHead.git "$FH_DIR"
@@ -196,8 +203,10 @@ if [ "$LLM_MODE" != none ]; then
 fi
 
 log "9/9 TLS, env, mynahctl"
-[ -f "$PREFIX/tls/cored.crt" ] || openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=mynah" \
-  -keyout "$PREFIX/tls/cored.key" -out "$PREFIX/tls/cored.crt" 2>/dev/null
+if [[ ! -e $PREFIX/.pg-init-pending && ! -L $PREFIX/.pg-init-pending && ! -f $PREFIX/tls/cored.crt ]]; then
+  openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=mynah" \
+    -keyout "$PREFIX/tls/cored.key" -out "$PREFIX/tls/cored.crt" 2>/dev/null
+fi
 if [ ! -f "$PREFIX/env" ]; then
 cat > "$PREFIX/env" <<ENV
 # Mynah cloud image — everything mynahctl needs. Edit, then: mynahctl restart

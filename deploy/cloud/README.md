@@ -53,22 +53,75 @@ detected or installed):
 git clone https://github.com/honwee/mynah.git ~/mynah/src     # or https://gitcode.com/honwee/mynah
 bash ~/mynah/src/deploy/cloud/bootstrap.sh                   # AutoDL
 bash ~/mynah/src/deploy/cloud/bootstrap.sh --llm bundled     # UCloud
-~/mynah/mynahctl start && ~/mynah/mynahctl status             # verify, then:
-~/mynah/mynahctl prepare-image
+~/mynah/mynahctl start && ~/mynah/mynahctl status             # verify the build
 ```
-
-`prepare-image` stops everything and scrubs per-instance state: it re-creates an
-empty Postgres cluster with a new password (so each instance made from the image
-gets its own admin password on first start), deletes the TLS certificate (minted
-again on start), logs, pid files, temp and shell history. Then check `~/.ssh`
-for your own keys (AutoDL injects `authorized_keys2`; remove it last, from the
-session you are already in) and click **保存镜像** (AutoDL) / **制作镜像** (UCloud).
-Publish with the text in `autodl.md` / `ucloud.md`.
 
 Knobs: `MYNAH_VERSION` (release to fetch cored + presets from), `MYNAH_CORED_BIN`
 (use a local build), `GH_PROXY` (ordered GitHub proxy prefixes, empty for
 direct downloads), `HF_ENDPOINT`, `PIP_INDEX_URL`, `TORCH_INDEX_URL`,
 `MYNAH_SEED_FH_MODELS` / `MYNAH_SEED_MODELSCOPE` (reuse weights already on disk).
+
+### Preparing an image for capture
+
+**Use a disposable builder only.** Both modes stop services, destroy the
+PostgreSQL cluster and password, and remove TLS keys, logs, PID files,
+temporary files and shell history. Choose one mode after verifying the build.
+
+- `~/mynah/mynahctl prepare-image` (default) clears any pending marker and
+  immediately creates an empty cluster. **All clones inherit the same
+  PostgreSQL password.**
+- `~/mynah/mynahctl prepare-image --defer-db-init` leaves an empty
+  `$PREFIX/.pg-init-pending` marker. Each clone creates its own cluster and
+  password on first start. Existing installations receive no automatic rotation.
+
+**Older installed controllers silently ignore `--defer-db-init` and run the
+default cleanup.** The Bash commands below check the installed controller
+against your updated checkout, then prepare and verify a deferred image
+using the default paths. Capture only if you see `Deferred database checks passed`.
+
+```bash
+grep -Fq -- '--defer-db-init' ~/mynah/mynahctl &&
+  cmp -s ~/mynah/src/deploy/cloud/mynahctl ~/mynah/mynahctl &&
+  ~/mynah/mynahctl prepare-image --defer-db-init &&
+  (
+    . ~/mynah/env &&
+    [[ -f "$PREFIX/.pg-init-pending" && ! -s "$PREFIX/.pg-init-pending" &&
+       ! -L "$PREFIX/.pg-init-pending" &&
+       ! -e "$PREFIX/.pgpass" && ! -L "$PREFIX/.pgpass" &&
+       ! -e "$PREFIX/tls/cored.key" && ! -e "$PREFIX/.firstboot-done" &&
+       ! -e "$PG_DATA" && ! -L "$PG_DATA" ]]
+  ) && echo 'Deferred database checks passed'
+```
+
+`PG_DATA` defaults to `/opt/mynah/pgdata`. If the version check fails, rerun
+the updated `bootstrap.sh` and repeat the checks. Bootstrap skips database
+and TLS initialization while the marker is pending. Keep the builder stopped.
+After any changes or test start, prepare again in the chosen mode and recheck
+before capture.
+
+Review `~/mynah/env` and `~/.ssh` for personal secrets. Remove AutoDL's
+`authorized_keys2` last from your current session. Click **保存镜像** (AutoDL)
+or **制作镜像** (UCloud). Publish with the text in `autodl.md` / `ucloud.md`.
+
+### First start and recovery
+
+On a deferred clone, `~/mynah/mynahctl start` generates a random password in
+`$PREFIX/.pgpass` (mode `0600`) and runs `initdb` with SCRAM authentication.
+The marker then reads `initialized` until the `mynah` database is ready.
+The controller removes the marker on success and reuses the password and
+cluster across restarts. In both modes, first start separately generates
+the admin password, JWT secret and TLS certificate. Luna selection uses
+its own `.firstboot-done` marker.
+
+If startup fails, check the error and PostgreSQL log (default
+`/opt/mynah/pg.log`). An unexpected listener or inconsistent files stop
+deferred initialization without replacing the cluster. If database creation
+failed after `initdb`, fix the cause and retry `start` to reuse the cluster
+and password. Interrupted `initdb` may need manual recovery. Without a marker,
+bootstrap also stops if it finds an incomplete installation. Preserve the
+data, password and marker for diagnosis and restore a matching cluster and
+password from backup if needed. Never delete them or run `prepare-image`
+on a valuable instance.
 
 ### Optional SHA-256 verification
 

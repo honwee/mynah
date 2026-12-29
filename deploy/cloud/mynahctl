@@ -1,16 +1,66 @@
 #!/usr/bin/env bash
 # mynahctl — start/stop the natively installed Mynah stack on a cloud image.
-#   mynahctl start|stop|restart|status|logs [service]|pull-llm|password|prepare-image
+#   mynahctl start|stop|restart|status|logs [service]|pull-llm|password
+#   mynahctl prepare-image [--defer-db-init]
 # Reads <prefix>/env (written by bootstrap.sh). Services, in start order:
 #   pg tts asr turn avatar llm cored
+
+# Bootstrap sources these helpers. The installed controller is standalone.
+pg_as_mynah(){
+  local cmd
+  printf -v cmd '%q ' "$@"
+  su -s /bin/bash mynah -c "$cmd" 9>&-
+}
+
+pg_password() (
+  umask 077
+  local tmp password
+  password=$(openssl rand -hex 12) || return 1
+  [[ $password =~ ^[0-9a-f]{24}$ ]] || return 1
+  tmp=$(mktemp -- "$PREFIX/.pgpass.XXXXXXXX") || return 1
+  trap 'rm -f -- "$tmp"' EXIT
+  trap 'exit 1' HUP INT TERM
+  printf '%s\n' "$password" > "$tmp" && mv -T -- "$tmp" "$PREFIX/.pgpass"
+)
+
+pg_initdb() (
+  # The mynah user cannot traverse /root. Stage the password beside PG_DATA.
+  umask 077
+  local pwfile
+  pwfile=$(mktemp -- "$(dirname "$PG_DATA")/.mynah-pgpw.XXXXXXXX") || return 1
+  trap 'rm -f -- "$pwfile" || exit 1' EXIT
+  trap 'exit 1' HUP INT TERM
+  cat "$PREFIX/.pgpass" > "$pwfile" && chown mynah "$pwfile" &&
+    mkdir -m 700 -- "$PG_DATA" && chown mynah:mynah "$PG_DATA" &&
+    pg_as_mynah "$PG_PREFIX/bin/initdb" -D "$PG_DATA" -U mynah --auth=scram-sha-256 --pwfile="$pwfile" -E UTF8 >/dev/null &&
+    [[ -s $PG_DATA/PG_VERSION ]]
+)
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -uo pipefail
+if [[ ${1:-} == prepare-image && $# -gt 1 && ( $# != 2 || $2 != --defer-db-init ) ]]; then
+  echo "usage: mynahctl prepare-image [--defer-db-init]" >&2
+  exit 2
+fi
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENV_FILE="${MYNAH_ENV:-$HERE/env}"
 [ -f "$ENV_FILE" ] || { echo "no env file at $ENV_FILE (run bootstrap.sh first)"; exit 1; }
-set -a; . "$ENV_FILE"; set +a
+set -a
+# shellcheck source=/dev/null
+. "$ENV_FILE"
+set +a
+# Lock the prefix itself, outside the files scrubbed by prepare-image.
+# Close FD 9 for long-lived servers so they cannot retain the lock.
+case ${1:-} in
+  start|stop|restart|prepare-image)
+    exec 9<"${PREFIX:?}" || exit 1
+    flock -x 9 || exit 1;;
+esac
 LOGS="$PREFIX/logs"; RUN="$PREFIX/run"; mkdir -p "$LOGS" "$RUN"
+PG_PENDING="$PREFIX/.pg-init-pending"
 # Postgres runs as user "mynah", which cannot write under /root — its log lives next to its data.
 PG_LOG="$(dirname "$PG_DATA")/pg.log"; touch "$PG_LOG" && chown mynah "$PG_LOG" 2>/dev/null
+# shellcheck source=/dev/null
 . "$CONDA_ROOT/etc/profile.d/conda.sh"
 PY="$CONDA_ROOT/envs/mynah/bin/python"
 PRESETS="$PREFIX/presets"; ASSETS="$SRC/workers/avatar/assets"
@@ -19,7 +69,7 @@ SERVICES="pg tts asr turn avatar llm cored"
 
 port_open(){ (exec 3<>"/dev/tcp/127.0.0.1/$1") 2>/dev/null; }
 wait_port(){ # port name seconds
-  local i; for i in $(seq 1 "$3"); do port_open "$1" && return 0; sleep 1; done
+  for _ in $(seq 1 "$3"); do port_open "$1" && return 0; sleep 1; done
   echo "  !! $2 did not open :$1 within $3s — see $LOGS/$2.log"; return 1
 }
 pid_of(){ [ -f "$RUN/$1.pid" ] && cat "$RUN/$1.pid"; }
@@ -27,7 +77,7 @@ alive(){ local p; p=$(pid_of "$1"); [ -n "$p" ] && [ -r "/proc/$p/status" ] && !
 spawn(){ # name cmd... (runs in its own session so stop can kill the whole tree)
   local name="$1"; shift
   if alive "$name"; then echo "  $name already running (pid $(pid_of "$name"))"; return 0; fi
-  setsid nohup "$@" >>"$LOGS/$name.log" 2>&1 < /dev/null &
+  setsid nohup "$@" 9>&- >>"$LOGS/$name.log" 2>&1 < /dev/null &
   echo $! > "$RUN/$name.pid"
 }
 common_env(){ # exported for every python worker
@@ -36,15 +86,67 @@ common_env(){ # exported for every python worker
   export MODELSCOPE_CACHE="$PREFIX/data/modelscope" HF_HUB_OFFLINE=1
   mkdir -p "$TMPDIR" "$XDG_CACHE_HOME"
 }
-pg_ctl(){ su -s /bin/bash mynah -c "$PG_PREFIX/bin/pg_ctl -D $PG_DATA -o '-p $PG_PORT -k /tmp -c listen_addresses=127.0.0.1' $*"; }
+pg_ctl(){ pg_as_mynah "$PG_PREFIX/bin/pg_ctl" -D "$PG_DATA" -o "-p $PG_PORT -k /tmp -c listen_addresses=127.0.0.1" "$@"; }
 dsn(){ echo "postgres://mynah:$(cat "$PREFIX/.pgpass")@127.0.0.1:$PG_PORT/mynah?sslmode=disable"; }
 
+pg_die(){ echo "  !! PostgreSQL: $*" >&2; exit 1; }
+
+start_pending_pg(){
+  local password result
+  local -a connection=(-w -h 127.0.0.1 -p "$PG_PORT" -U mynah)
+  [[ -f $PG_PENDING && ! -L $PG_PENDING ]] || pg_die "invalid $PG_PENDING"
+  if [[ ! -s $PG_PENDING ]]; then
+    # Only a freshly prepared image can enter initdb. Never clear leftovers
+    # from an interrupted initialization or adopt an existing cluster.
+    if [[ -e $PG_DATA || -L $PG_DATA || -e $PREFIX/.pgpass || -L $PREFIX/.pgpass ]]; then
+      pg_die "unexpected data or password with $PG_PENDING, inspect before retrying"
+    fi
+    if port_open "$PG_PORT"; then pg_die "unexpected listener on :$PG_PORT"; fi
+    pg_password || pg_die "password generation failed"
+    pg_initdb || pg_die "initdb failed, inspect $PG_DATA"
+    printf 'initialized\n' > "$PG_PENDING" || return 1
+  elif [[ $(<"$PG_PENDING") != initialized ]]; then
+    pg_die "unknown state in $PG_PENDING"
+  fi
+
+  # createdb may have failed, or succeeded before the marker was removed.
+  [[ ! -L $PG_DATA && -s $PG_DATA/PG_VERSION && -f $PREFIX/.pgpass && ! -L $PREFIX/.pgpass &&
+     $(stat -c %a "$PREFIX/.pgpass") == 600 ]] || pg_die "inconsistent cluster or password with $PG_PENDING"
+  password=$(<"$PREFIX/.pgpass")
+  [[ $password =~ ^[0-9a-f]{24}$ ]] || pg_die "invalid $PREFIX/.pgpass"
+  if port_open "$PG_PORT"; then
+    pg_ctl status >/dev/null || pg_die "unexpected listener on :$PG_PORT"
+  else
+    pg_ctl -w -l "$PG_LOG" start >/dev/null || pg_die "start failed, see $PG_LOG"
+    wait_port "$PG_PORT" pg 30 || return 1
+  fi
+  result=$(PGPASSWORD="$password" pg_as_mynah "$PG_PREFIX/bin/psql" "${connection[@]}" -X -d postgres -Atc \
+    "SELECT current_setting('data_directory'), EXISTS (SELECT 1 FROM pg_database WHERE datname='mynah')") ||
+    pg_die "could not check the application database"
+  case "$result" in
+    "$PG_DATA|t") ;;
+    "$PG_DATA|f")
+      PGPASSWORD="$password" pg_as_mynah "$PG_PREFIX/bin/createdb" "${connection[@]}" mynah ||
+        pg_die "createdb failed, fix the error and retry start";;
+    *) pg_die "unexpected server on :$PG_PORT";;
+  esac
+  rm -- "$PG_PENDING"
+}
+
 start_pg(){
+  if [[ -e $PG_PENDING || -L $PG_PENDING ]]; then
+    start_pending_pg
+    return
+  fi
+  [[ -s $PG_DATA/PG_VERSION && -s $PREFIX/.pgpass ]] ||
+    pg_die "missing cluster or password without $PG_PENDING, refusing to initialize"
   if port_open "$PG_PORT"; then echo "  pg already listening :$PG_PORT"; return 0; fi
   pg_ctl -l "$PG_LOG" start >/dev/null
   wait_port "$PG_PORT" pg 30 || { tail -5 "$PG_LOG"; return 1; }
-  su -s /bin/bash mynah -c "PGPASSWORD=$(cat "$PREFIX/.pgpass") $PG_PREFIX/bin/psql -h 127.0.0.1 -p $PG_PORT -U mynah -d postgres -tAc \"SELECT 1 FROM pg_database WHERE datname='mynah'\"" | grep -q 1 \
-    || su -s /bin/bash mynah -c "PGPASSWORD=$(cat "$PREFIX/.pgpass") $PG_PREFIX/bin/createdb -h 127.0.0.1 -p $PG_PORT -U mynah mynah"
+  local password
+  password=$(<"$PREFIX/.pgpass") || return 1
+  PGPASSWORD="$password" pg_as_mynah "$PG_PREFIX/bin/psql" -h 127.0.0.1 -p "$PG_PORT" -U mynah -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='mynah'" | grep -q 1 \
+    || PGPASSWORD="$password" pg_as_mynah "$PG_PREFIX/bin/createdb" -h 127.0.0.1 -p "$PG_PORT" -U mynah mynah
 }
 start_tts(){ common_env; spawn tts env TTS_EDGE_PORT="$TTS_PORT" TTS_EDGE_DEFAULT_VOICE="$VOICE" "$PY" "$SRC/workers/tts-edge/server.py"; wait_port "$TTS_PORT" tts 60; }
 start_asr(){ common_env; spawn asr "$PY" "$SRC/workers/asr/server.py" --port "$ASR_PORT" --http-port "${ASR_HTTP_PORT:-9404}" --device cuda:0; wait_port "$ASR_PORT" asr 240; }
@@ -68,7 +170,7 @@ start_llm(){
   # question is not spent waiting on a cold load — cored gives up on a chat
   # request long before a 7B model finishes loading on a busy GPU.
   echo "  loading $LLM_MODEL onto the GPU ..."
-  local i; for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     if curl -sf -m 240 "http://127.0.0.1:$LLM_PORT/api/generate" -d "{\"model\":\"$LLM_MODEL\",\"keep_alive\":-1}" >/dev/null 2>&1; then
       curl -s "http://127.0.0.1:$LLM_PORT/api/ps" | "$PY" -c 'import sys,json; m=json.load(sys.stdin).get("models",[]); print("  resident:", ", ".join("%s (%.1f GB VRAM)" % (x.get("name"), x.get("size_vram",0)/2**30) for x in m) or "none")'
       return 0
@@ -83,11 +185,15 @@ pull_llm(){
   # with `ollama create`. LLM_GGUF_URL= (empty) falls back to `ollama pull`.
   llm_env
   if [ -n "${LLM_GGUF_URL:-}" ]; then
-    local f="$LLM_DIR/gguf/$(basename "$LLM_GGUF_URL")"
+    local f
+    f="$LLM_DIR/gguf/$(basename "$LLM_GGUF_URL")"
     mkdir -p "$LLM_DIR/gguf"
     if [ ! -f "$f" ]; then
       echo "  downloading $(basename "$f") from ${LLM_GGUF_URL%%/models/*} ..."
-      curl -fL -C - --retry 3 --connect-timeout 20 --speed-limit 51200 --speed-time 60 --progress-bar -o "$f.part" "$LLM_GGUF_URL" 2>&1 | tr '\r' '\n' | awk 'NR%40==0' ; test "${PIPESTATUS[0]}" = 0 && mv "$f.part" "$f" || { echo "  GGUF download failed, falling back to ollama pull"; pull_llm_registry; return; }
+      curl -fL -C - --retry 3 --connect-timeout 20 --speed-limit 51200 --speed-time 60 --progress-bar -o "$f.part" "$LLM_GGUF_URL" 2>&1 | tr '\r' '\n' | awk 'NR%40==0'
+      if [[ ${PIPESTATUS[0]} != 0 ]] || ! mv "$f.part" "$f"; then
+        echo "  GGUF download failed, falling back to ollama pull"; pull_llm_registry; return
+      fi
     fi
     printf 'FROM %s\n' "$f" > "$LLM_DIR/gguf/Modelfile"
     "$PREFIX/ollama/bin/ollama" create "$LLM_MODEL" -f "$LLM_DIR/gguf/Modelfile" 2>&1 | tr '\r' '\n' | grep -av '^\s*$' | tail -3
@@ -169,12 +275,15 @@ do_start(){
   echo "  (self-signed certificate — click through; through SSH forward $TLS_PORT $ADMIN_PORT $ICE_TCP_PORT)"
   do_password
 }
-do_stop(){
+stop_workers(){
   local s p
   for s in cored llm avatar turn asr tts; do
     p=$(pid_of "$s"); [ -n "$p" ] || continue
     kill -- -"$p" 2>/dev/null || kill "$p" 2>/dev/null; rm -f "$RUN/$s.pid"; echo "stopped $s"
   done
+}
+do_stop(){
+  stop_workers
   port_open "$PG_PORT" && { pg_ctl stop -m fast >/dev/null && echo "stopped pg"; }
   true
 }
@@ -190,21 +299,45 @@ do_password(){
   local l; l=$(grep -h "initial admin" "$LOGS/cored.log" 2>/dev/null | tail -1)
   if [ -n "$l" ]; then echo "  console login: ${l#*— }"; else echo "  console login: admin / (password only printed on the very first start — see $LOGS/cored.log, or reset via the database)"; fi
 }
-# Scrub per-instance state before 保存镜像 / 制作镜像 so every instance made from
-# the image mints its own admin password, DB password and TLS certificate:
-#   - fresh, empty Postgres cluster (cored migrates + creates admin on first start)
-#   - new DB password, no TLS cert (ensure_tls regenerates), no logs/pids/tmp
-#   - first-boot marker cleared (Luna is re-selected on the first start)
+# A closed port alone does not establish that it is safe to remove PG_DATA.
+stop_image_pg(){
+  local status
+  if [[ -L $PG_DATA ]]; then return 1; fi
+  if [[ -e $PG_DATA ]]; then
+    [[ -s $PG_DATA/PG_VERSION ]] || return 1
+    pg_ctl status >/dev/null
+    status=$?
+    if [[ $status == 0 ]]; then
+      pg_ctl stop -m fast -w >/dev/null || return 1
+      pg_ctl status >/dev/null
+      status=$?
+    fi
+    # pg_ctl status returns 3 for a stopped server, 4 for an inaccessible directory.
+    [[ $status == 3 && ! -e $PG_DATA/postmaster.pid ]] || return 1
+  fi
+  ! port_open "$PG_PORT"
+}
+
+# Both modes scrub admin, TLS and Luna state. Only deferred images also
+# leave creation of the cluster and its password to each instance.
 do_prepare_image(){
-  do_stop; sleep 1
+  stop_workers
+  sleep 1
+  stop_image_pg || pg_die "cannot verify $PG_DATA is stopped and :$PG_PORT is free, refusing to scrub"
   echo "resetting database cluster at $PG_DATA"
-  rm -rf "$PG_DATA"; mkdir -p "$PG_DATA"; chown mynah:mynah "$PG_DATA"; chmod 700 "$PG_DATA"
-  (umask 077; openssl rand -hex 12 > "$PREFIX/.pgpass")
-  cp "$PREFIX/.pgpass" /tmp/.mynah-pgpw && chown mynah /tmp/.mynah-pgpw
-  su -s /bin/bash mynah -c "$PG_PREFIX/bin/initdb -D $PG_DATA -U mynah --auth=scram-sha-256 --pwfile=/tmp/.mynah-pgpw -E UTF8 >/dev/null" || { echo "initdb failed"; exit 1; }
-  rm -f /tmp/.mynah-pgpw
-  rm -rf "$PREFIX/tls" "$LOGS"/* "$RUN"/* "$PREFIX/data/tmp"/* "$PREFIX/.firstboot-done" "$PG_LOG"
-  rm -f /root/.bash_history "$HOME/.python_history" "$HOME/.wget-hsts"; history -c 2>/dev/null
+  rm -rf -- "$PG_DATA" || return 1
+  rm -f -- "$PREFIX/.pgpass" "$PG_PENDING" || return 1
+  if [[ $# == 0 ]]; then
+    pg_password || pg_die "password generation failed"
+    pg_initdb || pg_die "initdb failed"
+  fi
+  rm -rf "$PREFIX/tls" "${LOGS:?}"/* "${RUN:?}"/* "$PREFIX/data/tmp"/* "$PREFIX/.firstboot-done" "$PG_LOG" || return 1
+  rm -f /root/.bash_history "$HOME/.python_history" "$HOME/.wget-hsts" || return 1
+  history -c 2>/dev/null
+  if [[ ${1:-} == --defer-db-init ]]; then
+    : > "$PG_PENDING" || return 1
+    echo "PostgreSQL initialization deferred until the first start"
+  fi
   echo "image state scrubbed. Still yours to check before saving:"
   echo "  - no personal SSH keys left in ~/.ssh (authorized_keys / authorized_keys2 / id_*)"
   echo "  - nothing of yours in $ENV_FILE"
@@ -219,6 +352,6 @@ case "${1:-}" in
   logs) if [ "${2:-}" = pg ]; then tail -n 50 -F "$PG_LOG"; else tail -n 50 -F "$LOGS/${2:-cored}.log"; fi;;
   pull-llm) pull_llm;;
   password) do_password;;
-  prepare-image) do_prepare_image;;
-  *) sed -n 2,6p "$0"; exit 2;;
+  prepare-image) shift; do_prepare_image "$@";;
+  *) sed -n 2,7p "$0"; exit 2;;
 esac
