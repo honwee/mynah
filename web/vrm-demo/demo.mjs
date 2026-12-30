@@ -44,6 +44,8 @@ picker("audio-file", "audio", file => audio.start("Audio file", file));
 window.addEventListener("pagehide", () => audio.stop());
 
 const params = new URLSearchParams(location.search);
+const motion = byId("motion");
+motion.checked = params.get("motion") !== "0";
 const slug = params.get("slug");
 if (slug && /^[a-z0-9][a-z0-9-]{1,62}$/.test(slug)) {
   document.querySelector(".local").textContent = "Channel · " + slug;
@@ -119,7 +121,7 @@ function frame(now) {
   previous = now;
   audio.update();
   try {
-    const driven = stage?.render(audio.weights, now / 1000, elapsed / 1000);
+    const driven = stage?.render(audio.weights, now / 1000, elapsed / 1000, audio.rms, motion.checked);
     if (driven && audio.current?.timing?.submit(
       1000 * audio.context.currentTime, performance.now(), audio.weights.closed <= 0.75,
     )) {

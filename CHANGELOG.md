@@ -7,6 +7,7 @@
 - The [browser lab](docs/design/vrm-browser-avatar-prototype.md) animates Pip or a local VRM/glTF model from an audio file or microphone (#15).
 - Opt-in `audio_only` channels send CPU-encoded Opus replies over WebRTC without allocating an avatar worker. Live replies still require cored, PostgreSQL and a speech provider. Channel access and concurrency limits still apply (#16).
 - Refined Mandarin mouth shapes and added timing diagnostics and a reduced-resolution mode. Cloud voice activity detection now handles interruptions during audio bursts (#17).
+- Pip and local VRM avatars now breathe, glance around and gesture during speech. Turn off **Natural motion** to isolate lip-sync.
 
 ### Browser SDK
 

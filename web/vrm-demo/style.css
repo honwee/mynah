@@ -47,6 +47,8 @@ section { background: white; border-radius: 22px; border: 1px solid #e2e4eb; ove
 #notice { position: absolute; top: 42%; width: 100%; padding: 0 10%; text-align: center; }
 .model { padding: 20px 24px; gap: 10px; }
 .model div { min-width: 0; margin-right: auto; }
+.motion { display: flex; align-items: center; gap: 6px; font-size: 13px; white-space: nowrap; cursor: pointer; }
+.motion input { margin: 0; accent-color: #6955bf; cursor: pointer; }
 h2 { font-size: 19px; letter-spacing: -0.6px; font-weight: 650; margin: 0; }
 #name { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 #rig { font-size: 13px; color: #626576; }
@@ -87,12 +89,15 @@ button[hidden] { display: none; }
 output { text-align: right; }
 .sync { justify-content: space-between; gap: 4px; color: #585b70; margin-top: 18px; font-size: 13px; }
 #delay { color: #20212b; font-weight: 600; }
+@media (max-width: 1000px) {
+  .model { flex-wrap: wrap; }
+  .motion { order: 1; flex-basis: 100%; }
+}
 @media (max-width: 800px) {
   body { max-width: 590px; }
   main { grid-template-columns: 100%; gap: 16px; }
   .stage { min-height: 0; flex: auto; aspect-ratio: 1.13; }
   .model, .panel { padding: 16px; }
-  .model { flex-wrap: wrap; }
   .model div { flex: 1 1 90px; }
   button { padding: 0 9px; font-size: 13px; }
   #state, .fps { top: 12px; font-size: 11px; padding: 5px 9px; }
