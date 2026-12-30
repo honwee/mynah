@@ -27,6 +27,13 @@ the preview shows an error and the audio meters still work.
    named vowel morphs or `jawOpen`. Plain glTF without mouth targets still
    renders. **Reset** restores the animated procedural avatar.
 
+**Natural motion** is on by default. Pip and VRM avatars breathe, sway, blink
+and glance around. Speech energy adds small nods and arm gestures. Pip uses
+its eye and cheek lights for expression. VRM models use available bones and
+compatible `happy` and `relaxed` presets. Uncheck **Natural motion** or open
+the lab with `?motion=0` (or `&motion=0` on an existing query) to keep only
+lip-sync. A fixed seed and elapsed time keep blinks and glances repeatable.
+
 The level is RMS in dBFS. FPS counts submitted frames. The delay estimate uses
 only the demo signal. It reports P95 from scheduled onset to a submitted frame
 with at least 25% commanded opening. `n` counts submitted openings among the
@@ -100,7 +107,7 @@ channel's visitor token. Keep admin credentials out of the lab URL.
    report HTTP 429. **Stop** or selecting a local source in the first tab
    disconnects it. Retry in the second tab after the server releases the slot.
 
-Run the mapping, timing and simulated channel tests with Node and no npm install.
+Run the mapping, motion, timing and simulated channel tests with Node and no npm install.
 
 ```sh
 node --test web/vrm-demo/*.test.mjs
