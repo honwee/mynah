@@ -15,6 +15,7 @@
 
 ### Security and deployment
 
+- Added a [Colab FlashHead prototype](docs/design/colab-flashhead-deployment.md) with a standard-library WebSocket relay, a mock worker, a T4 benchmark notebook and a Starter Tier publishing guide. T4 performance remains unmeasured.
 - Git ignores local Compose environment files, including `.env.prod`, and keeps the example templates (#14).
 - Operators can bind inference workers to a private or loopback IP (#25) and restrict MuseTalk bake loads, preloads and publication to a trusted directory (#27).
 - The bundled visitor pages, SDK and VRM lab support optional per-session tokens for visitor controls (#26).
