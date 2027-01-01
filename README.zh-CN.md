@@ -220,6 +220,12 @@ worker 会根据权重切换到 **192px** 并输出警告。需另备已烘焙�
 
 TTS 和 LLM 走 **OpenAI 兼容 HTTP**（`/v1/audio/speech`、`/v1/chat/completions`），任何兼容的服务或云端接口都能通过配置 / `.env` 直接替换。
 
+#### Adaption（可选）
+
+在「配置中心 → 对话模型」选择 **Adaption**（`adaption`），默认接入方式仍为 `openai`。请用自己的 Adaption 账号获取密钥，设置为 `cored` 进程的环境变量 `ADAPTION_API_KEY`。容器部署时要把该变量传给服务。建议将 `api_key` 留空，填入的值会优先于环境变量。`base_url` 和 `model` 留空时分别使用 `https://api.prod.adaptionlabs.ai/api/v1` 和 `glm-5.3-flash`。只使用可信的自定义地址。通过[管理 API](docs/api/admin-api.md) 的 PUT 部分更新切换时，请显式清空这三个字段，以免沿用原服务的配置。
+
+Mynah 对 Adaption 固定使用 `reasoning_effort="low"`，为推理和回复合计预留至少 1024 个 token。可在管理配置中调高 `llm.max_tokens`，仅对 Adaption 生效。系统只朗读回复正文。抽测中，短回复耗时约 1.2–4.5 秒。SSE 流式回复（`llm.stream`）仅通过模拟服务测试，首个 token 的延迟和实时语音表现尚未验证。请先查阅 Adaption 套餐条款，关于免费套餐限制输出或导出的说法尚未证实。
+
 ## 商用与许可
 
 Mynah 自身代码采用 **Apache-2.0**（[LICENSE](LICENSE)）。**默认附带的形象引擎可以商用**：FlashHead 是 Apache-2.0，wav2lipLS 用的是自训权重，唯一不可商用的引擎（经典 Rudrabha Wav2Lip）已经移除。各组件的来源、注意事项以及部署前要自己确认的两点，见 **[LICENSING.md](LICENSING.md)**。

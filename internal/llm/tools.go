@@ -5,12 +5,10 @@ package llm
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"net/http"
 	"sort"
 	"strings"
 
@@ -50,6 +48,7 @@ type chatToolsReq struct {
 	Messages []wireMsg  `json:"messages"`
 	Stream   bool       `json:"stream"`
 	Tools    []wireTool `json:"tools,omitempty"`
+	reasoningOptions
 }
 
 func toWire(msgs []Message) []wireMsg {
@@ -105,30 +104,15 @@ func (c *Client) StreamChatTools(ctx context.Context, _ string, history, extra [
 	msgs = append(msgs, extra...)
 	msgs = append(msgs, history...)
 
-	req := chatToolsReq{Model: c.Model, Messages: toWire(msgs), Stream: c.Streaming}
+	req := chatToolsReq{Model: c.Model, Messages: toWire(msgs), Stream: c.Streaming, reasoningOptions: c.reasoning()}
 	for _, t := range tools {
 		req.Tools = append(req.Tools, wireTool{Type: "function", Function: t})
 	}
-	body, _ := json.Marshal(req)
-
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.BaseURL+"/v1/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return "", nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	if c.APIKey != "" {
-		httpReq.Header.Set("Authorization", "Bearer "+c.APIKey)
-	}
-	resp, err := c.HTTP.Do(httpReq)
+	resp, err := c.postChat(ctx, req)
 	if err != nil {
 		return "", nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return "", nil, fmt.Errorf("llm status %d: %s", resp.StatusCode, string(b))
-	}
 
 	if !c.Streaming {
 		var tc toolChunk
@@ -147,7 +131,7 @@ func (c *Client) StreamChatTools(ctx context.Context, _ string, history, extra [
 			calls = append(calls, core.ToolCall{ID: w.ID, Name: w.Function.Name,
 				Arguments: w.Function.Arguments})
 		}
-		return reply, calls, nil
+		return reply, calls, c.checkReply(ctx, reply, calls)
 	}
 
 	var full strings.Builder
@@ -209,5 +193,5 @@ func (c *Client) StreamChatTools(ctx context.Context, _ string, history, extra [
 		}
 		calls = append(calls, *acc[i])
 	}
-	return full.String(), calls, nil
+	return full.String(), calls, c.checkReply(ctx, full.String(), calls)
 }

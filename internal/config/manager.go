@@ -29,20 +29,18 @@ type Manager struct {
 // operator explicitly set (so an untouched flag never shadows a DB value).
 func NewManager(ctx context.Context, db *store.Store, flagLayer map[string]json.RawMessage) (*Manager, error) {
 	m := &Manager{db: db, flagLayer: flagLayer}
-	cfg := Defaults()
-	if err := applyLayer(&cfg, flagLayer); err != nil {
-		return nil, err
-	}
+	var dbLayer map[string]json.RawMessage
 	if db != nil {
-		dbLayer, err := m.loadDBLayer(ctx)
+		var err error
+		dbLayer, err = m.loadDBLayer(ctx)
 		if err != nil {
 			return nil, err
 		}
-		if err := applyLayer(&cfg, dbLayer); err != nil {
-			return nil, err
-		}
 	}
-	m.cfg = cfg
+	m.cfg = Defaults()
+	if err := applyLayers(&m.cfg, flagLayer, dbLayer); err != nil {
+		return nil, err
+	}
 	return m, nil
 }
 
@@ -100,14 +98,11 @@ func (m *Manager) Put(ctx context.Context, group string, body []byte) (hot bool,
 
 	// Rebuild the full merge (defaults < flags < DB) under the write lock.
 	cfg := Defaults()
-	if err := applyLayer(&cfg, m.flagLayer); err != nil {
-		return false, err
-	}
 	dbLayer, err := m.loadDBLayer(ctx)
 	if err != nil {
 		return false, err
 	}
-	if err := applyLayer(&cfg, dbLayer); err != nil {
+	if err := applyLayers(&cfg, m.flagLayer, dbLayer); err != nil {
 		return false, err
 	}
 

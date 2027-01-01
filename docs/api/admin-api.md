@@ -144,22 +144,29 @@ PATCH 和重新发布都按保存后的引擎与 `max_concurrent` 核算配额�
 
 ## config(三层合并:默认值 < 启动 flag < 数据库)
 
-组:`llm`(provider/base_url/model/api_key/bot_id/stream/system_prompt)、`tts`(base_url/voice)、`rag`(enabled/embed_url/embed_model/embed_dim/chunk_size/chunk_overlap/top_k/threshold/timeout_ms/rerank_url/rerank_model/rerank_api_key/rerank_candidates)、`system`(listen/worker_addr/video_codec/...)。
+组包括 `llm`(provider/base_url/model/api_key/bot_id/stream/system_prompt/max_tokens)、`tts`(base_url/voice)、`rag`(enabled/embed_url/embed_model/embed_dim/chunk_size/chunk_overlap/top_k/threshold/timeout_ms/rerank_url/rerank_model/rerank_api_key/rerank_candidates)、`system`(listen/worker_addr/video_codec/...)。
 
 `llm.stream`(默认 true):流式回复。开=边生成边逐句送 TTS,首响最快;关=等完整回复再合成,只为不支持 SSE 的 OpenAI 兼容后端准备(coze 忽略此开关,始终流式)。
 `rag.rerank_*`(企业版):精排服务配置,rerank_url 留空=关闭;OSS 二进制无精排客户端,静默忽略。rerank_candidates=0 为自动(top_k×4,12~20)。
 
 ### 对话引擎 provider
 
-`llm.provider` 选对话协议,傻瓜式契约:下拉选 provider → 填 base_url + api_key → 测试连接 → 保存热生效。
+在「配置中心 → 对话模型」选择接入方式（`llm.provider`），按需填写下表中的字段，测试连接后保存即可热生效。
 
 | provider | 覆盖 | 字段 |
 |---|---|---|
 | `openai`(默认) | ollama / vLLM / FastGPT / RAGFlow / OneAPI / 云端 | base_url + api_key(可选) + model + system_prompt |
 | `dify` | Dify 应用(API Key 已绑定应用) | base_url + api_key |
 | `coze` | 扣子 bot(Chat API v3) | api_key + bot_id(base_url 留空默认 api.coze.cn) |
+| `adaption` | Adaption（可选） | base_url + model + api_key + system_prompt + stream + max_tokens |
 
 选 dify/coze 时人设与知识库归平台侧:`system_prompt` 不生效,建议 `rag.enabled=false` 避免双重检索(Dify conversation 由 cored 按会话自动映射)。
+
+**Adaption** 的 `base_url` 和 `model` 留空时分别使用 `https://api.prod.adaptionlabs.ai/api/v1` 和 `glm-5.3-flash`。仅可将地址改为可信服务，密钥会随请求发送。配置中的 `api_key` 优先，建议留空并通过 `cored` 进程的环境变量 `ADAPTION_API_KEY` 提供自己账号的密钥。部分更新会保留旧值。切换并使用上述默认值时，向 `PUT /api/v1/config/llm` 提交 `{"provider":"adaption","base_url":"","model":"","api_key":""}`。
+
+Adaption 固定使用 `reasoning_effort="low"`，推理和回复共用至少 1024 个 token 的预算。`llm.max_tokens` 仅对 Adaption 生效，可调高预算。TTS 只朗读回复正文。`llm.stream` 可切换 SSE 流式回复和完整回复。SSE 仅通过模拟服务测试。
+
+抽测中短回复耗时约 1.2–4.5 秒，首个 token 的延迟和实时语音表现尚未验证。请查阅 Adaption 的套餐条款，关于免费套餐限制输出或导出的说法尚未证实。
 
 ```bash
 # 测试连接(用提交值发一轮真实对话,不落库)

@@ -37,7 +37,7 @@ function PlaygroundChatPane({ navigate }) {
   const [input, setInput] = React.useState("");
   const [busy, setBusy] = React.useState(false);
   const [persona, setPersona] = React.useState(null); // 当前线上人设（只读预览）
-  const [provider, setProvider] = React.useState(null); // llm 接入方式：openai/dify/coze
+  const [provider, setProvider] = React.useState(null); // llm 接入方式
   const [ragOn, setRagOn] = React.useState(null);
   const msgsRef = React.useRef(null);
   const stickRef = React.useRef(true); // 用户是否贴在底部（贴底才自动滚）

@@ -37,6 +37,43 @@ func TestConfigLayerPrecedence(t *testing.T) {
 	}
 }
 
+func TestAdaptionModelLayers(t *testing.T) {
+	t.Setenv("ADAPTION_API_KEY", t.Name())
+	if err := Validate("llm", []byte(`{"provider":"adaption","max_tokens":2048}`)); err != nil {
+		t.Fatal(err)
+	}
+	localModel := Defaults().LLM.Model
+	for _, tc := range []struct {
+		name, flags, settings, want string
+	}{
+		{"provider only", `{}`, `{"provider":"adaption"}`, "glm-5.3-flash"},
+		{"explicit flag", `{"model":"custom"}`, `{"provider":"adaption"}`, "custom"},
+		{"explicit local model", `{"model":"` + localModel + `"}`, `{"provider":"adaption"}`, localModel},
+		{"settings win", `{"model":"custom"}`, `{"provider":"adaption","model":"other"}`, "other"},
+		{"clear flag", `{"model":"custom"}`, `{"provider":"adaption","model":""}`, "glm-5.3-flash"},
+		{"null keeps flag", `{"model":"custom"}`, `{"model":null}`, "custom"},
+		{"legacy", `{}`, `{"stream":false}`, localModel},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Defaults()
+			flags := map[string]json.RawMessage{"llm": json.RawMessage(tc.flags)}
+			settings := map[string]json.RawMessage{"llm": json.RawMessage(tc.settings)}
+			if err := applyLayers(&cfg, flags, settings); err != nil {
+				t.Fatal(err)
+			}
+			if cfg.LLM.Model != tc.want {
+				t.Errorf("model = %q, want %q", cfg.LLM.Model, tc.want)
+			}
+			if cfg.LLM.Provider == "adaption" && cfg.LLM.BaseURL != "https://api.prod.adaptionlabs.ai/api/v1" {
+				t.Error("missing default endpoint in the merged config")
+			}
+			if cfg.LLM.APIKey != "" {
+				t.Error("environment fallback must not appear in the merged config")
+			}
+		})
+	}
+}
+
 func TestValidatePartialUpdates(t *testing.T) {
 	if err := Validate("brain", []byte(`{"mode":"local"}`)); err != nil {
 		t.Fatalf("valid partial update: %v", err)

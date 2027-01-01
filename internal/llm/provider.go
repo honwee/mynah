@@ -5,12 +5,26 @@ package llm
 
 import (
 	"fmt"
+	"os"
+	"strings"
 
 	"mynah/core"
 )
 
 // Providers lists the selectable provider keys, in console display order.
-var Providers = []string{"openai", "dify", "coze"}
+var Providers = []string{"openai", "dify", "coze", "adaption"}
+
+// AdaptionDefaults resolves the public settings shared by the merged config
+// and callers that construct a provider directly. Only FromConfig reads the key.
+func AdaptionDefaults(baseURL, model string) (string, string) {
+	if baseURL == "" {
+		baseURL = "https://api.prod.adaptionlabs.ai/api/v1"
+	}
+	if model == "" {
+		model = "glm-5.3-flash"
+	}
+	return baseURL, model
+}
 
 // FromConfig builds the provider for the given llm config values. An empty
 // provider means "openai" (pre-provider configs and flag-only setups).
@@ -35,6 +49,18 @@ func FromConfig(provider, baseURL, model, apiKey, system, botID string, stream b
 			return nil, fmt.Errorf("coze provider requires api_key and bot_id")
 		}
 		return NewCoze(baseURL, apiKey, botID), nil
+	case "adaption":
+		if apiKey == "" {
+			apiKey = os.Getenv("ADAPTION_API_KEY")
+		}
+		if apiKey == "" {
+			return nil, fmt.Errorf("adaption provider requires api_key or ADAPTION_API_KEY")
+		}
+		baseURL, model = AdaptionDefaults(baseURL, model)
+		c := New(strings.TrimRight(baseURL, "/"), model, apiKey, system)
+		c.Streaming = stream
+		c.adaption = true
+		return c, nil
 	}
-	return nil, fmt.Errorf("unknown llm provider %q (want openai/dify/coze)", provider)
+	return nil, fmt.Errorf("unknown llm provider %q (want %s)", provider, strings.Join(Providers, "/"))
 }

@@ -223,6 +223,8 @@ window.PLI18N = (function () {
     "国内版留空即可；海外版填 https://api.coze.com": "Leave empty for coze.cn; use https://api.coze.com for the global version",
     "在扣子 → API 管理中创建个人访问令牌": "Create a personal access token in Coze → API management",
     "打开你的 bot 编排页，浏览器地址栏 bot/ 后面的数字串": "Open your bot's edit page — the number after bot/ in the address bar",
+    "服务地址和模型名留空时使用 Adaption 默认值": "Leave the endpoint and model blank to use the Adaption defaults",
+    "留空时由服务端读取环境变量 ADAPTION_API_KEY": "Leave blank to use the server's ADAPTION_API_KEY environment variable",
     "OpenAI 兼容服务地址（ollama / vLLM / FastGPT / RAGFlow / 云端均可）": "OpenAI-compatible endpoint (ollama / vLLM / FastGPT / RAGFlow / cloud)",
 
     /* ---- 配置中心 ---- */
