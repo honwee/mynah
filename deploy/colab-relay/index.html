@@ -1,0 +1,177 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="data:,">
+  <title>FlashHead relay · Mynah</title>
+  <style>
+    * { box-sizing: border-box }
+    body { margin: 0; background: #f4f6f3; color: #192e2a; font: 16px/1.5 system-ui,sans-serif }
+    main { max-width: 900px; margin: 6vh auto; padding: 22px }
+    header, form, .row, figcaption { display: flex; align-items: center; gap: 12px; flex-wrap: wrap }
+    header { padding-bottom: 20px; border-bottom: 1px solid #cfd8d3; font-size: 20px }
+    #status { margin-left: auto; font-size: 15px; font-weight: 600 }
+    #status::before { content: "●"; margin-right: 8px; color: #b26123 }
+    #status.online::before { color: #108755 }
+    h1 { font-size: clamp(30px, 5vw, 44px); letter-spacing: -.04em; margin: 24px 0 0 }
+    p { margin: 4px 0 22px; color: #455c55 }
+    #notice { background: #fff1da; color: #704219; padding: 12px 16px; border-radius: 10px }
+    section { background: white; border: 1px solid #d7e0dc; border-radius: 16px; padding: 22px }
+    input, button { border: 1px solid #bbcac4; font: inherit; border-radius: 9px; padding: 10px 14px }
+    input { min-width: 0; flex: 1 1 140px; background: #f8faf9 }
+    button { font-weight: 600; background: white; color: inherit; cursor: pointer }
+    button:hover:enabled { border-color: #14805f }
+    button:disabled { opacity: .52; cursor: default }
+    #connect { background: #183d34; color: white }
+    #test { background: #bcff82; border-color: #9ddc6b }
+    article { display: grid; grid-template-columns: 1fr 1fr; gap: 24px; margin-top: 24px }
+    figure { margin: 0 }
+    #preview { display: grid; place-items: center; background: #102333; color: #b6cbd2;
+               border-radius: 12px; aspect-ratio: 16/9; overflow: hidden }
+    img { width: 100% }
+    figcaption { justify-content: space-between; font-size: 14px; margin-top: 8px }
+    h2 { margin: 0; font-size: 17px }
+    #log { margin-top: 12px; font: 14px/1.65 monospace; overflow-wrap: anywhere; white-space: pre-wrap }
+    .row { margin-top: 20px }
+    @media (max-width: 660px) {
+      article { grid-template-columns: 1fr }
+      main { margin: 0 auto; padding: 14px }
+      section { padding: 16px }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <svg width="36" height="36" viewBox="0 0 36 36" aria-hidden="true">
+      <rect width="36" height="36" rx="11" fill="currentColor"/>
+      <path d="M8 17v2m5-7v12m5-17v22m5-17v12m5-7v2" stroke="#bcff82" stroke-width="3"/>
+    </svg>
+    <strong>Mynah</strong>
+    <span id="status" role="status">Checking worker…</span>
+  </header>
+  <h1>FlashHead relay</h1>
+  <p>Operator console · Test messages and synthetic audio only. No microphone access.</p>
+  <p id="notice" hidden>Video unavailable. The full demo falls back to a browser VRM avatar
+    with audio_only replies. Send a new test when the worker returns.</p>
+  <section aria-label="Relay controls">
+    <form id="login" autocomplete="off">
+      <label for="token">Relay token</label>
+      <input id="token" type="password" autocomplete="off" required>
+      <button id="connect">Connect</button>
+    </form>
+    <article>
+      <figure>
+        <div id="preview">
+          <span id="empty">Waiting for a frame</span>
+          <img id="frame" hidden alt="Latest frame from the worker">
+        </div>
+        <figcaption>Worker output <span id="count">0 frames</span></figcaption>
+      </figure>
+      <div>
+        <h2>Relay activity</h2>
+        <div id="log" role="log">Connect to start a test.</div>
+      </div>
+    </article>
+    <div class="row">
+      <button id="test" disabled>Send test</button>
+      <button id="tone" disabled>Send tone</button>
+      <button id="disconnect" disabled>Disconnect</button>
+    </div>
+  </section>
+</main>
+<script>
+  const el = id => document.getElementById(id);
+  let socket, frameURL, frames = 0;
+  const events = [];
+  function log(message) {
+    events.unshift(message);
+    events.length = Math.min(events.length, 6);
+    el("log").textContent = events.join("\n");
+  }
+  function clearFrame() {
+    if (frameURL) URL.revokeObjectURL(frameURL);
+    frameURL = null;
+    el("frame").removeAttribute("src");
+    el("frame").hidden = true;
+    el("empty").hidden = false;
+  }
+  function presence(online) {
+    el("status").textContent = online == null ? "Status unavailable" : online ? "Worker online" : "Worker offline";
+    el("status").classList.toggle("online", !!online);
+    el("notice").hidden = online !== false;
+    el("test").disabled = el("tone").disabled = !socket || !online;
+    if (!online) clearFrame();
+  }
+  async function checkStatus() {
+    try {
+      const status = await (await fetch("/status")).json();
+      if (!socket) presence(status.worker_online);
+    } catch {
+      if (!socket) presence(null);
+    }
+  }
+  checkStatus();
+  if (!window.isSecureContext) {
+    el("token").disabled = el("connect").disabled = true;
+    log("Use HTTPS or a loopback address.");
+  }
+  el("login").onsubmit = event => {
+    event.preventDefault();
+    if (!window.isSecureContext || socket) return;
+    el("token").disabled = el("connect").disabled = true;
+    log("Connecting…");
+    socket = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/browser");
+    socket.onopen = () => {
+      socket.send(JSON.stringify({type: "auth", token: el("token").value}));
+      el("token").value = "";
+    };
+    socket.onmessage = ({data}) => {
+      if (typeof data === "string") {
+        const event = JSON.parse(data);
+        if (event.type === "status") {
+          el("disconnect").disabled = false;
+          presence(event.worker_online);
+          log(event.worker_online ? "Connected · worker online" : "Connected · worker offline");
+        } else {
+          log(event.type + " · " + event.message);
+        }
+        return;
+      }
+      clearFrame();
+      frameURL = URL.createObjectURL(new Blob([data], {type: "image/png"}));
+      el("frame").src = frameURL;
+      el("frame").hidden = false;
+      el("empty").hidden = true;
+      frames++;
+      el("count").textContent = frames + (frames === 1 ? " frame" : " frames");
+      log("Received PNG · " + data.size + " bytes");
+    };
+    socket.onclose = ({code}) => {
+      socket = null;
+      frames = 0;
+      el("count").textContent = "0 frames";
+      el("token").value = "";
+      el("token").disabled = el("connect").disabled = false;
+      el("disconnect").disabled = true;
+      presence(null);
+      log(code === 1008 ? "Token rejected. Try again." : "Disconnected. Connect to run another test.");
+      checkStatus();
+    };
+  };
+  el("test").onclick = () => {
+    socket.send(JSON.stringify({type: "test", message: "Hello, Mynah!"}));
+    log("Sent test message");
+  };
+  el("tone").onclick = () => {
+    const pcm = new DataView(new ArrayBuffer(16000 * 4));
+    for (let i = 0; i < 16000; i++) pcm.setFloat32(i * 4, .1 * Math.sin(2 * Math.PI * 220 * i / 16000), true);
+    socket.send(pcm);
+    log("Sent 1 s tone · 16 kHz mono");
+  };
+  el("disconnect").onclick = () => socket.close();
+</script>
+</body>
+</html>
