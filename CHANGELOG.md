@@ -21,6 +21,7 @@
 - Cloud builders can verify individual bootstrap downloads (#30) and defer PostgreSQL initialization so each clone generates its own password on first start (#33).
 - Opt-in avatar editing lets the console and admin API change a video channel's avatar with per-engine quota checks while preserving its other published settings (#31).
 - Optional admin JWT revocation invalidates the account's earlier tokens on password change. The caller must sign in again when this is enabled (#35).
+- Added [Adaption](README.md#adaption-optional) as an optional chat provider with support for `ADAPTION_API_KEY`. The default remains `openai`.
 
 ### Bug fixes and setup
 

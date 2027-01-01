@@ -142,6 +142,7 @@ const LLM_PROVIDERS = [
   { key: "openai", label: "OpenAI 兼容", desc: "ollama / vLLM / FastGPT / RAGFlow / OneAPI / 各家云端" },
   { key: "dify", label: "Dify", desc: "Dify 应用（云端或私有化部署）" },
   { key: "coze", label: "Coze（扣子）", desc: "扣子智能体" },
+  { key: "adaption", label: "Adaption", desc: "Adaption · Chat Completions" },
 ];
 
 /* 各 provider 的表单字段。必填项尽量只留 base_url + api_key；
@@ -161,10 +162,17 @@ function llmFields(provider) {
       { k: "bot_id", label: "Bot ID", type: "text", placeholder: "73428668*****", help: "打开你的 bot 编排页，浏览器地址栏 bot/ 后面的数字串" },
     ];
   }
-  return [
+  const connection = provider === "adaption" ? [
+    { k: "base_url", label: "服务地址", type: "text", placeholder: "https://api.prod.adaptionlabs.ai/api/v1", help: "服务地址和模型名留空时使用 Adaption 默认值" },
+    { k: "api_key", label: "API Key", type: "password", help: "留空时由服务端读取环境变量 ADAPTION_API_KEY" },
+    { k: "model", label: "模型名", type: "text", placeholder: "glm-5.3-flash" },
+  ] : [
     { k: "base_url", label: "服务地址", type: "text", placeholder: "http://127.0.0.1:11434", help: "OpenAI 兼容服务地址（ollama / vLLM / FastGPT / RAGFlow / 云端均可）" },
     { k: "api_key", label: "API Key", type: "password", help: "云端服务密钥，本地 ollama 留空" },
     { k: "model", label: "模型名", type: "text" },
+  ];
+  return [
+    ...connection,
     { k: "stream", label: "流式回复", type: "switch", help: "开启时边生成边播报，首句响应最快（推荐）；个别不支持流式输出的兼容服务才需要关闭" },
     { k: "system_prompt", label: "人设 Prompt", type: "textarea", rows: 12, help: "数字人人设。修改后立即生效，无需重启" },
   ];
@@ -181,6 +189,7 @@ function LLMTestButton({ draft }) {
         provider: draft.provider || "openai", base_url: draft.base_url || "",
         model: draft.model || "", api_key: draft.api_key || "", bot_id: draft.bot_id || "",
         stream: draft.stream !== false,
+        ...(draft.provider === "adaption" && { max_tokens: draft.max_tokens }),
       });
       setResult({ ok: true, text: t("连接正常（{0} ms）", r.latency_ms) });
     } catch (e) {
@@ -409,7 +418,21 @@ function GroupForm({ group, original, allConfig, onSaved }) {
   const isBrain = group === "brain";
   const brainMode = isBrain ? (draft.mode || "local") : null;
   const fields = isLLM ? llmFields(provider) : isTurn ? turnFields(turnMode) : isBrain ? brainFields(brainMode) : def.fields;
-  const platformMode = isLLM && provider !== "openai";
+  const platformMode = provider === "dify" || provider === "coze";
+
+  function selectProvider(next) {
+    if (provider !== "adaption" && next !== "adaption") {
+      set("provider", next);
+      return;
+    }
+    // 切换 Adaption 时不沿用其他服务的连接信息，切回原服务则恢复已保存的值。
+    const connection = next === (original.provider || "openai") ? original :
+      { provider: next, base_url: "", api_key: "", model: "", bot_id: "" };
+    setDraft((d) => ({
+      ...d, provider: connection.provider, base_url: connection.base_url,
+      api_key: connection.api_key, model: connection.model, bot_id: connection.bot_id,
+    }));
+  }
 
   /* 知识库在「云端大脑 + 云端判停」组合下用不上：服务端在收到问题的同时就
      开始生成，cored 没有插入检索结果的时机（create_response=false 服务端不支持，
@@ -432,7 +455,7 @@ function GroupForm({ group, original, allConfig, onSaved }) {
         ) : null}
         {isLLM ? (
           <Field label={t("接入方式")} help={(LLM_PROVIDERS.find((p) => p.key === provider) || {}).desc}>
-            <select className="select" style={{ maxWidth: 320 }} value={provider} onChange={(e) => set("provider", e.target.value)}>
+            <select className="select" style={{ maxWidth: 320 }} value={provider} onChange={(e) => selectProvider(e.target.value)}>
               {LLM_PROVIDERS.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
             </select>
           </Field>

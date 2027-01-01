@@ -26,14 +26,23 @@ type Deps struct {
 	MakeReranker func(config.RAG) core.Reranker // EE seam, already adapted by the caller; nil-safe
 }
 
-// BuildLLM constructs the chat provider. Returns (nil, nil) when chat is
-// disabled — no base URL on a non-coze provider — matching cored's startup gate
-// (app.go makeChat).
+// BuildLLM returns (nil, nil) when chat is disabled. Coze and Adaption
+// supply their own endpoints when the base URL is empty.
 func BuildLLM(c config.LLM) (core.ChatProvider, error) {
-	if c.BaseURL == "" && c.Provider != "coze" { // coze defaults its base URL
+	if c.BaseURL == "" && c.Provider != "coze" && c.Provider != "adaption" {
 		return nil, nil
 	}
-	return llm.FromConfig(c.Provider, c.BaseURL, c.Model, c.APIKey, c.SystemPrompt, c.BotID, c.StreamOn())
+	return NewChatProvider(c)
+}
+
+// NewChatProvider also serves the console connection test, which always
+// attempts to build the provider from the submitted values.
+func NewChatProvider(c config.LLM) (core.ChatProvider, error) {
+	p, err := llm.FromConfig(c.Provider, c.BaseURL, c.Model, c.APIKey, c.SystemPrompt, c.BotID, c.StreamOn())
+	if client, ok := p.(*llm.Client); ok {
+		client.MaxTokens = c.MaxTokens
+	}
+	return p, err
 }
 
 // BuildTTS constructs the TTS client (always non-nil). Style instructions and

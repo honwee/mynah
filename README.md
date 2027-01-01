@@ -291,6 +291,25 @@ Each worker speaks one streaming contract, so you can swap implementations:
 TTS and LLM are **OpenAI-compatible HTTP** (`/v1/audio/speech`, `/v1/chat/completions`),
 so any compatible server or cloud endpoint drops in via config / `.env`.
 
+#### Adaption (optional)
+
+Select **Adaption** (`adaption`) under **Settings → Chat Model**. The default
+remains `openai`. Use your own Adaption account and supply its key through
+`ADAPTION_API_KEY` in the `cored` process environment. In containers, pass the
+variable to the service. Leave `api_key` blank, since a configured key takes
+precedence. Blank `base_url` and `model` use `https://api.prod.adaptionlabs.ai/api/v1`
+and `glm-5.3-flash`. Only override the endpoint with one you trust. When
+switching via a partial [admin API](docs/api/admin-api.md) PUT, explicitly
+clear all three fields to avoid reusing the previous provider's settings.
+
+Mynah always sends `reasoning_effort="low"` and sets a minimum budget of 1,024
+tokens for reasoning and the reply. To raise this budget, increase the
+Adaption-only `llm.max_tokens` setting in admin config. Only reply content is
+spoken. Short replies took about 1.2–4.5 seconds in spot checks.
+SSE streaming (`llm.stream`) was tested with a mock only. Time to first token
+and real-time voice performance are unverified. Check Adaption's plan terms
+before use. Reports of free-plan limits on output or export are unconfirmed.
+
 ## Commercial use & licensing
 
 Mynah's own code is **Apache-2.0** ([LICENSE](LICENSE)). **The bundled

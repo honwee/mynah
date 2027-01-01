@@ -9,19 +9,21 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+
+	"mynah/internal/llm"
 )
 
 type LLM struct {
-	// Provider selects the chat protocol: "openai" (default; covers ollama,
-	// vLLM, FastGPT, RAGFlow, OneAPI, clouds), "dify", or "coze". With a
-	// platform provider the persona and knowledge live on the platform side:
+	// Provider selects "openai" (default), "dify", "coze", or "adaption".
+	// Dify and Coze manage persona and knowledge on the platform side:
 	// system_prompt is ignored and rag should stay off.
 	Provider     string `json:"provider"`
 	BaseURL      string `json:"base_url"`
 	Model        string `json:"model"`
 	APIKey       string `json:"api_key"`
 	SystemPrompt string `json:"system_prompt"`
-	BotID        string `json:"bot_id"` // coze only: which bot the key talks to
+	BotID        string `json:"bot_id"`               // coze only: which bot the key talks to
+	MaxTokens    int    `json:"max_tokens,omitempty"` // adaption only, includes reasoning
 	// Stream toggles streaming replies. On (default) the reply is sliced into
 	// sentences and spoken while the model is still generating (lowest first
 	// response). Off waits for the complete reply before synthesis — only
@@ -327,6 +329,31 @@ func groupPtr(cfg *Config, group string) (any, error) {
 		return &cfg.Instinct, nil
 	}
 	return nil, fmt.Errorf("unknown config group %q", group)
+}
+
+// applyLayers resolves provider defaults after merging explicit overrides.
+func applyLayers(cfg *Config, layers ...map[string]json.RawMessage) error {
+	for _, layer := range layers {
+		if err := applyLayer(cfg, layer); err != nil {
+			return err
+		}
+	}
+	if cfg.LLM.Provider == "adaption" {
+		// Defaults supplies a local model. Replay only the model overrides
+		// against an empty value so even an explicit local model wins.
+		var explicit struct {
+			Model string `json:"model"`
+		}
+		for _, layer := range layers {
+			if raw, ok := layer["llm"]; ok {
+				if err := json.Unmarshal(raw, &explicit); err != nil {
+					return err
+				}
+			}
+		}
+		cfg.LLM.BaseURL, cfg.LLM.Model = llm.AdaptionDefaults(cfg.LLM.BaseURL, explicit.Model)
+	}
+	return nil
 }
 
 // applyLayer overlays one layer (group -> raw JSON object) onto cfg.

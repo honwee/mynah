@@ -25,10 +25,9 @@ type Message = core.ChatMessage
 // llm.system_prompt empty.
 const DefaultSystemPrompt = "你是一个数字人助手，用简短、口语化的中文回答，不要用列表、markdown 或表情符号。"
 
-// Client is the openai provider: POST {BaseURL}/v1/chat/completions with
-// stream=true (or a single non-streaming request when Stream is off).
+// Client speaks the OpenAI chat completions protocol, with optional SSE.
 type Client struct {
-	BaseURL string // e.g. http://127.0.0.1:11434 (no trailing /v1)
+	BaseURL string // service root, or Adaption's versioned API base
 	Model   string
 	APIKey  string // optional (bearer)
 	System  string // system prompt
@@ -36,6 +35,9 @@ type Client struct {
 	// that can't do SSE. onDelta then fires once with the whole reply.
 	Streaming bool
 	HTTP      *http.Client
+
+	adaption  bool
+	MaxTokens int // Adaption only
 }
 
 func New(baseURL, model, apiKey, system string) *Client {
@@ -50,6 +52,21 @@ type chatReq struct {
 	Model    string    `json:"model"`
 	Messages []Message `json:"messages"`
 	Stream   bool      `json:"stream"`
+	reasoningOptions
+}
+
+type reasoningOptions struct {
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
+}
+
+func (c *Client) reasoning() reasoningOptions {
+	if !c.adaption {
+		return reasoningOptions{}
+	}
+	// Reasoning shares the output budget. Leave room for a short spoken
+	// answer even when a smaller limit would be spent entirely on reasoning.
+	return reasoningOptions{ReasoningEffort: "low", MaxTokens: max(1024, c.MaxTokens)}
 }
 
 type chatChunk struct {
@@ -70,6 +87,46 @@ type chatResp struct {
 	} `json:"choices"`
 }
 
+// postChat is shared by ordinary turns and rounds with tools.
+func (c *Client) postChat(ctx context.Context, payload any) (*http.Response, error) {
+	base := c.BaseURL
+	if c.adaption {
+		base = strings.TrimSuffix(base, "/v1")
+	}
+	body, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/v1/chat/completions", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if c.APIKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.APIKey)
+	}
+	resp, err := c.HTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		if c.adaption {
+			// Upstream diagnostics may echo credentials into session logs.
+			return nil, fmt.Errorf("adaption status %d", resp.StatusCode)
+		}
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return nil, fmt.Errorf("llm status %d: %s", resp.StatusCode, string(b))
+	}
+	return resp, nil
+}
+
+// Decode only content, never reasoning_content. A tool call can legitimately
+// have no content, but a reasoning-only answer leaves nothing to speak.
+func (c *Client) checkReply(ctx context.Context, reply string, calls []core.ToolCall) error {
+	if c.adaption && ctx.Err() == nil && len(calls) == 0 && strings.TrimSpace(reply) == "" {
+		return fmt.Errorf("adaption: empty reply content (reasoning may have exhausted max_tokens)")
+	}
+	return nil
+}
+
 // Stream sends the system prompt + extra per-turn messages (e.g. RAG context,
 // injected after the system prompt, never stored in history) + history, and
 // invokes onDelta with each content fragment as it arrives. Returns the full
@@ -79,26 +136,13 @@ func (c *Client) Stream(ctx context.Context, history []Message, extra []Message,
 	msgs = append(msgs, Message{Role: "system", Content: c.System})
 	msgs = append(msgs, extra...)
 	msgs = append(msgs, history...)
-	body, _ := json.Marshal(chatReq{Model: c.Model, Messages: msgs, Stream: c.Streaming})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		c.BaseURL+"/v1/chat/completions", bytes.NewReader(body))
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if c.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+c.APIKey)
-	}
-	resp, err := c.HTTP.Do(req)
+	resp, err := c.postChat(ctx, chatReq{
+		Model: c.Model, Messages: msgs, Stream: c.Streaming, reasoningOptions: c.reasoning(),
+	})
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		return "", fmt.Errorf("llm status %d: %s", resp.StatusCode, string(b))
-	}
 
 	if !c.Streaming {
 		var cr chatResp
@@ -109,6 +153,9 @@ func (c *Client) Stream(ctx context.Context, history []Message, extra []Message,
 			return "", fmt.Errorf("llm response has no choices")
 		}
 		reply := cr.Choices[0].Message.Content
+		if err := c.checkReply(ctx, reply, nil); err != nil {
+			return "", err
+		}
 		if reply != "" {
 			onDelta(reply)
 		}
@@ -141,7 +188,7 @@ func (c *Client) Stream(ctx context.Context, history []Message, extra []Message,
 	if err := sc.Err(); err != nil && ctx.Err() == nil {
 		return full.String(), err
 	}
-	return full.String(), nil
+	return full.String(), c.checkReply(ctx, full.String(), nil)
 }
 
 // StreamChat implements core.ChatProvider. The openai protocol is stateless,
