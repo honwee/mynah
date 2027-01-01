@@ -26,6 +26,7 @@
 
 ### Bug fixes and setup
 
+- The [Colab T4 benchmark](deploy/colab-relay/flashhead-t4-benchmark.ipynb) uses a compatible MediaPipe stack in an isolated Python 3.10 environment and shows pip output and failure details. Production FlashHead requirements are unchanged.
 - The wav2lipLS installer now downloads the public `wav2lipls-256.pth` by default. The hardware guide explains how to obtain the 384 checkpoint (`9f91446`).
 - The wav2lipLS worker accepts the 256 checkpoint selector (#12) and detects the model size from the weights (#24).
 - Fixed stalls in document chunking and crashes on incomplete Pipecat audio frames. Nonpositive `top_k` now defaults to five in RAG and the knowledge-base search test (#13, #20).
