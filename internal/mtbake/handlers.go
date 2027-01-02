@@ -42,6 +42,10 @@ func (h *Handlers) Register(register func(pattern string, fn http.HandlerFunc)) 
 }
 
 func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
+	h.createWithLimit(w, r, maxUploadBytes)
+}
+
+func (h *Handlers) createWithLimit(w http.ResponseWriter, r *http.Request, maxUploadBytes int64) {
 	cfg := h.runner.Config()
 	if err := cfg.Ready(); err != nil {
 		fail(w, http.StatusNotImplemented, err.Error())
@@ -49,11 +53,19 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxUploadBytes)
 	// 32MB in memory, the rest spooled to disk by net/http.
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	err := r.ParseMultipartForm(32 << 20)
+	// A malformed query can return an error alongside a parsed form.
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	if err == nil {
+		// Count any bytes after the final multipart boundary against the same cap.
+		_, err = io.Copy(io.Discard, r.Body)
+	}
+	if err != nil {
 		fail(w, http.StatusBadRequest, "读取上传失败（超过 512MB？）: "+err.Error())
 		return
 	}
-	defer r.MultipartForm.RemoveAll()
 
 	name := strings.TrimSpace(strings.ToLower(r.FormValue("name")))
 	if err := ValidateName(name); err != nil {

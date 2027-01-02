@@ -16,6 +16,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -32,6 +33,7 @@ import (
 const (
 	maxUploadBytes = 20 << 20 // 20MB reference audio cap (per clip)
 	maxClips       = 5        // at most this many reference clips per upload
+	formOverhead   = 1 << 20  // multipart framing and text fields on top of the audio
 	uploadTimeout  = 60 * time.Second
 	previewTimeout = 60 * time.Second
 	previewSeed    = 42 // fixed seed so auditions of the same voice+text are reproducible
@@ -210,6 +212,35 @@ func (e *Extension) Register(r core.RouteRegistrar, deps core.AdminDeps) {
 	r.Private("POST /api/v1/tts/voices/transcribe", e.transcribe())
 }
 
+// parseUpload parses a multipart form whose whole body may not exceed maxBody,
+// writing the error response and returning false on failure.
+// ParseMultipartForm's argument only bounds memory (the rest spools to disk),
+// so the body itself has to be capped first.
+func parseUpload(w http.ResponseWriter, req *http.Request, maxBody int64) bool {
+	req.Body = http.MaxBytesReader(w, req.Body, maxBody)
+	err := req.ParseMultipartForm(maxUploadBytes)
+	if err == nil {
+		// The multipart parser stops at the final boundary. Count the epilogue too.
+		_, err = io.Copy(io.Discard, req.Body)
+	}
+	if err != nil {
+		if req.MultipartForm != nil {
+			req.MultipartForm.RemoveAll()
+		}
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
+			fail(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("upload request exceeds %d MiB", maxBody>>20))
+		case errors.Is(err, multipart.ErrMessageTooLarge):
+			fail(w, http.StatusRequestEntityTooLarge, err.Error())
+		default:
+			fail(w, http.StatusBadRequest, "multipart parse: "+err.Error())
+		}
+		return false
+	}
+	return true
+}
+
 // transcribe runs the uploaded reference audio through the SenseVoice ASR
 // worker so the console can pre-fill the ICL reference text (which is what
 // makes a clone actually resemble the speaker). Audio is decoded to 16k mono
@@ -220,10 +251,10 @@ func (e *Extension) transcribe() http.HandlerFunc {
 			fail(w, http.StatusServiceUnavailable, "transcription not available (asr/ffmpeg missing)")
 			return
 		}
-		if err := req.ParseMultipartForm(maxUploadBytes); err != nil {
-			fail(w, http.StatusBadRequest, "multipart parse: "+err.Error())
+		if !parseUpload(w, req, maxUploadBytes+formOverhead) {
 			return
 		}
+		defer req.MultipartForm.RemoveAll()
 		file, hdr, err := req.FormFile("audio_sample")
 		if err != nil {
 			fail(w, http.StatusBadRequest, `missing "audio_sample" file field`)
@@ -284,10 +315,10 @@ func (e *Extension) upload(ttsBase func() string) http.HandlerFunc {
 			fail(w, http.StatusServiceUnavailable, "tts service not configured")
 			return
 		}
-		if err := req.ParseMultipartForm(maxUploadBytes); err != nil {
-			fail(w, http.StatusBadRequest, "multipart parse: "+err.Error())
+		if !parseUpload(w, req, maxClips*maxUploadBytes+formOverhead) {
 			return
 		}
+		defer req.MultipartForm.RemoveAll()
 		name := strings.TrimSpace(req.FormValue("name"))
 		if !nameRe.MatchString(name) {
 			fail(w, http.StatusBadRequest, "name must be 2-40 chars of a-z 0-9 _ -")

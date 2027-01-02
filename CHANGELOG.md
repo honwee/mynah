@@ -37,6 +37,7 @@
 - cored discards retrieval and reranking results that arrive after the RAG deadline (#32).
 - Voice cloning preserves the first nonempty clip's filename when forwarding unconverted audio (#36).
 - Avatar training and motion uploads now reject duplicate `video` fields with HTTP 400 and return HTTP 413 as soon as a video exceeds 200 MiB (#40).
+- Knowledge-base document, voice-clone and transcription uploads now cap the whole request body and return HTTP 413 when it is exceeded. Previously an oversized multipart upload could fill the temp disk.
 - In full Compose, cored and avatartrain share `/app/uploads` for training and motion videos. Training and motion extraction now use the same `IDLEBAKE_PORT` setting as idle baking (#42).
 
 ### Tests

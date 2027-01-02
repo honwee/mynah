@@ -7,6 +7,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -186,6 +187,146 @@ func TestUploadFallbackUsesFirstNonEmptyClip(t *testing.T) {
 func TestUploadAllClipsEmpty(t *testing.T) {
 	req := namedUploadRequest(t, "demo", "yes", uploadClip{"empty.wav", ""}, uploadClip{"empty.ogg", ""})
 	serveJSON(t, testExtension(t).upload(testBase), req, http.StatusBadRequest)
+}
+
+type zeros struct{}
+
+func (zeros) Read(p []byte) (int, error) {
+	clear(p)
+	return len(p), nil
+}
+
+type countingReader struct {
+	io.Reader
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.Reader.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+type sizedPart struct {
+	field string
+	size  int64
+}
+
+// sizedRequest streams zero-filled parts after valid name and consent
+// fields. The counter reports how much of the body was consumed.
+func sizedRequest(t *testing.T, parts ...sizedPart) (*http.Request, *countingReader) {
+	t.Helper()
+	var b bytes.Buffer
+	var body []io.Reader
+	m := multipart.NewWriter(&b)
+	for key, value := range map[string]string{"name": "demo", "consent": "yes"} {
+		if err := m.WriteField(key, value); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, p := range parts {
+		var err error
+		if p.field == "ref_text" {
+			_, err = m.CreateFormField(p.field)
+		} else {
+			_, err = m.CreateFormFile(p.field, "clip.ogg")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		body = append(body, strings.NewReader(b.String()), io.LimitReader(zeros{}, p.size))
+		b.Reset()
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	counter := &countingReader{Reader: io.MultiReader(append(body, &b)...)}
+	req := httptest.NewRequest("POST", "/api/v1/tts/voices", counter)
+	req.Header.Set("Content-Type", m.FormDataContentType())
+	return req, counter
+}
+
+// transcribe refuses to run without ffmpeg and ASR. Neither is reachable here.
+func transcribeExtension(t *testing.T) *Extension {
+	e := testExtension(t)
+	e.ffmpeg, e.asrHTTP = "/nonexistent/ffmpeg", "https://asr.invalid"
+	return e
+}
+
+func checkNoTempFiles(t *testing.T, tmp string) {
+	t.Helper()
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Errorf("temp directory = %v, %v, want empty", files, err)
+	}
+}
+
+func TestOversizedBodyRejected(t *testing.T) {
+	for _, tc := range []struct {
+		label   string
+		handler func(*testing.T) http.HandlerFunc
+		maxBody int64
+	}{
+		{"transcribe", func(t *testing.T) http.HandlerFunc { return transcribeExtension(t).transcribe() }, 21 << 20},
+		{"upload", func(t *testing.T) http.HandlerFunc { return testExtension(t).upload(testBase) }, 101 << 20},
+	} {
+		t.Run(tc.label+"/extra part", func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			// The clip itself is valid, so only the body cap catches the extra part.
+			req, body := sizedRequest(t, sizedPart{"audio_sample", 1}, sizedPart{"extra", tc.maxBody + 1<<20})
+			serveJSON(t, tc.handler(t), req, http.StatusRequestEntityTooLarge)
+			if body.n != tc.maxBody+1 {
+				t.Errorf("read %d body bytes, want %d", body.n, tc.maxBody+1)
+			}
+			checkNoTempFiles(t, tmp)
+		})
+		t.Run(tc.label+"/clip one byte over", func(t *testing.T) {
+			tmp := t.TempDir()
+			t.Setenv("TMPDIR", tmp)
+			// Parsing succeeds and spools the clip before per-file validation.
+			req, _ := sizedRequest(t, sizedPart{"audio_sample", maxUploadBytes + 1})
+			serveJSON(t, tc.handler(t), req, http.StatusRequestEntityTooLarge)
+			checkNoTempFiles(t, tmp)
+		})
+		t.Run(tc.label+"/epilogue one byte over", func(t *testing.T) {
+			req := uploadRequest(t, "demo", "yes", "clip")
+			extra := io.LimitReader(zeros{}, tc.maxBody+1-req.ContentLength)
+			req.Body = io.NopCloser(io.MultiReader(req.Body, extra))
+			req.ContentLength = -1
+			serveJSON(t, tc.handler(t), req, http.StatusRequestEntityTooLarge)
+		})
+	}
+}
+
+func TestUploadOversizedTextField(t *testing.T) {
+	// The parser's non-file budget is exhausted before the 101 MiB body cap.
+	req, _ := sizedRequest(t, sizedPart{"audio_sample", 1}, sizedPart{"ref_text", 102 << 20})
+	serveJSON(t, testExtension(t).upload(testBase), req, http.StatusRequestEntityTooLarge)
+}
+
+// Clips at the documented limits must still fit under the body cap.
+func TestUploadAcceptsMaxClips(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	parts := make([]sizedPart, maxClips)
+	for i := range parts {
+		parts[i] = sizedPart{"audio_sample", maxUploadBytes}
+	}
+	req, _ := sizedRequest(t, parts...)
+	e := testExtension(t, ttsReply{"POST /v1/audio/voices", "application/json", `{"success":true}`, nil})
+	serveJSON(t, e.upload(testBase), req, http.StatusOK)
+	checkNoTempFiles(t, tmp)
+}
+
+func TestTranscribeAcceptsMaxClip(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir())
+	req, _ := sizedRequest(t, sizedPart{"audio_sample", maxUploadBytes})
+	w := httptest.NewRecorder()
+	transcribeExtension(t).transcribe()(w, req)
+	// Reaching the decoder means the upload passed every size check.
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "could not decode audio") {
+		t.Fatalf("got HTTP %d %s, want a decode failure", w.Code, w.Body)
+	}
 }
 
 func TestUploadForwardsValidatedFields(t *testing.T) {
