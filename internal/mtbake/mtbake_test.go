@@ -1,7 +1,11 @@
 package mtbake
 
 import (
+	"bytes"
 	"context"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -368,5 +372,77 @@ func TestRunnerBakeRoot(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func bakeUploadRequest(t *testing.T, videoSize int) (*http.Request, *bytes.Buffer) {
+	t.Helper()
+	var body bytes.Buffer
+	body.Grow(videoSize + 1024)
+	m := multipart.NewWriter(&body)
+	// Omit the name so a missing cap reaches validation instead of the database.
+	part, err := m.CreateFormFile("video", "clip.mp4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write(make([]byte, videoSize)); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/api/v1/avatars/bake-mt", &body)
+	req.Header.Set("Content-Type", m.FormDataContentType())
+	return req, &body
+}
+
+func TestCreateRejectsOversizedBody(t *testing.T) {
+	const limit = 1 << 10
+	cfg := Config{WorkDir: t.TempDir(), BakesDir: t.TempDir(), RepoDir: "repo", ModelsDir: "models", WorkersDir: "workers"}
+	h := NewHandlers(nil, NewRunner(nil, nil, cfg, nil))
+	for _, tc := range []struct {
+		name      string
+		videoSize int
+	}{
+		{"video", 64 * limit},
+		{"epilogue", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, body := bakeUploadRequest(t, tc.videoSize)
+			if body.Len() < limit {
+				body.Write(make([]byte, limit+1-body.Len()))
+			}
+			req.ContentLength = -1
+			size := body.Len()
+			rec := httptest.NewRecorder()
+			h.createWithLimit(rec, req, limit)
+
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "request body too large") {
+				t.Fatalf("got HTTP %d %s, want HTTP 400 for an oversized body", rec.Code, rec.Body)
+			}
+			if read := size - body.Len(); read != limit+1 {
+				t.Errorf("read %d body bytes, want %d", read, limit+1)
+			}
+			if _, err := os.Stat(filepath.Join(cfg.WorkDir, "uploads")); !os.IsNotExist(err) {
+				t.Errorf("upload directory was created for a rejected video: %v", err)
+			}
+		})
+	}
+}
+
+func TestCreateCleansUpOnQueryError(t *testing.T) {
+	cfg := Config{WorkDir: t.TempDir(), BakesDir: t.TempDir(), RepoDir: "repo", ModelsDir: "models", WorkersDir: "workers"}
+	h := NewHandlers(nil, NewRunner(nil, nil, cfg, nil))
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	req, _ := bakeUploadRequest(t, 32<<20+1)
+	req.URL.RawQuery = "bad=%zz"
+	rec := httptest.NewRecorder()
+	h.createWithLimit(rec, req, req.ContentLength)
+	if rec.Code != http.StatusBadRequest || req.MultipartForm == nil || !strings.Contains(rec.Body.String(), "invalid URL escape") {
+		t.Fatalf("got HTTP %d %s, want HTTP 400 after parsing the form", rec.Code, rec.Body)
+	}
+	if files, err := os.ReadDir(tmp); err != nil || len(files) != 0 {
+		t.Errorf("temp directory = %v, %v, want empty", files, err)
 	}
 }

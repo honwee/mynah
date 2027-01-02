@@ -1,7 +1,9 @@
 package control
 
 import (
+	"errors"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strconv"
 	"time"
@@ -189,6 +191,38 @@ func (s *Server) handleDocList(w http.ResponseWriter, r *http.Request) {
 	ok(w, out)
 }
 
+// maxDocUploadBody caps the whole upload request: one file at the limit plus
+// 1 MiB for multipart framing and small form fields.
+const maxDocUploadBody = knowledge.MaxUploadBytes + 1<<20
+
+// parseDocUpload parses the upload form, writing the error response and
+// returning false on failure. ParseMultipartForm's argument only bounds memory
+// (the rest spools to disk), so the body itself has to be capped first.
+func parseDocUpload(w http.ResponseWriter, r *http.Request) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxDocUploadBody)
+	err := r.ParseMultipartForm(knowledge.MaxUploadBytes)
+	if err == nil {
+		// The multipart parser stops at the final boundary. Count the epilogue too.
+		_, err = io.Copy(io.Discard, r.Body)
+	}
+	if err != nil {
+		if r.MultipartForm != nil {
+			r.MultipartForm.RemoveAll()
+		}
+		var tooLarge *http.MaxBytesError
+		switch {
+		case errors.As(err, &tooLarge):
+			fail(w, http.StatusRequestEntityTooLarge, "upload request exceeds 11 MiB")
+		case errors.Is(err, multipart.ErrMessageTooLarge):
+			fail(w, http.StatusRequestEntityTooLarge, err.Error())
+		default:
+			fail(w, http.StatusBadRequest, "multipart parse: "+err.Error())
+		}
+		return false
+	}
+	return true
+}
+
 // handleDocUpload accepts multipart/form-data with a "file" part (.txt/.md,
 // <=10MB), parses it, stores raw text as a pending document, and wakes the
 // ingester. Returns the document immediately; poll GET /documents/{id} for
@@ -204,10 +238,11 @@ func (s *Server) handleDocUpload(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "knowledge base not found")
 		return
 	}
-	if err := r.ParseMultipartForm(knowledge.MaxUploadBytes); err != nil {
-		fail(w, http.StatusBadRequest, "multipart parse: "+err.Error())
+	if !parseDocUpload(w, r) {
 		return
 	}
+	// The auth wrapper passes a request copy, so net/http can't see this form.
+	defer r.MultipartForm.RemoveAll()
 	file, hdr, err := r.FormFile("file")
 	if err != nil {
 		fail(w, http.StatusBadRequest, `missing "file" form field`)
